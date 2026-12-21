@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zip-tool"
-version = "5.0.0"
+version = "5.1.0"
 description = "小狗压缩工具：压缩、解压、查看压缩包"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]
-full = ["py7zr>=0.20", "pyzipper>=0.3", "tkinterdnd2>=0.3", "rarfile>=4.0", "pycdlib>=1.14", "zstandard>=0.20"]
+full = ["py7zr>=0.20", "pyzipper>=0.3", "tkinterdnd2>=0.3", "rarfile>=4.0", "pycdlib>=1.14", "zstandard>=0.20", "brotli>=1.0"]
 
 [project.scripts]
 zip-tool = "zip_tool:main"

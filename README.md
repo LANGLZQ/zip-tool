@@ -92,3 +92,17 @@ python3 zip_tool.py remove out.zip 旧文件.txt             # 从包里删文�
 
 - 界面支持深色模式和包内文件浏览预览
 - 中文 GBK 文件名的旧 zip 自动修复乱码
+
+## v5.1 新功能
+
+```bash
+python3 zip_tool.py repair 损坏.zip 抢救.zip          # 中央目录坏了也能抢救条目（学 Bandizip Pro）
+python3 zip_tool.py batch-extract 输出目录 a.zip b.tar.gz c.7z  # 批量解压，各进各的子目录（学 PeaZip）
+python3 zip_tool.py compress a.txt.br a.txt           # Brotli 单文件（学 NanaZip/PeaZip，需 pip install brotli）
+python3 zip_tool.py extract a.txt.br 输出目录
+```
+
+- repair 报告抢救/跳过数量；损坏、加密、路径穿越、重复条目会跳过。限制：整包读入内存，只抢救 stored/deflate/bzip2 条目，本地头本身损坏的条目救不回；一个都没救出时退出码为 1
+- batch-extract 单个包失败不中断其余，最后汇总；有失败退出码为 1；同名子目录自动加 -2/-3
+- .br 没装 brotli 时会明确提示安装，不崩溃；list/info/test/preview/convert 都支持 .br
+- 安全：zip/tar/7z/rar 里的符号链接/硬链接条目一律拒绝解压，防逃逸输出目录

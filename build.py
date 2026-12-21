@@ -17,6 +17,8 @@ def main() -> int:
         "--onefile", "--name", "zip-tool",
         "--collect-all", "py7zr",
         "--collect-all", "pyzipper",
+        "--collect-all", "brotli",
+        "--collect-all", "zstandard",
         "--collect-all", "zipcore",
         "zip_tool.py",
     ]

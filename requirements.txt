@@ -5,3 +5,4 @@ tkinterdnd2>=0.3   # 图形界面拖拽（可选）
 rarfile>=4.0       # RAR 解压（还需要系统装 unrar）
 pycdlib>=1.14      # ISO 查看/解压
 zstandard>=0.20    # .zst 单文件压缩/解压（可选）
+brotli>=1.0        # .br 单文件压缩/解压（可选）
