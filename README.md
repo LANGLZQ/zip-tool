@@ -76,3 +76,19 @@ python3 zip_tool.py preview 压缩包.zip 文件名.txt
 - 右键菜单：`python3 zip_tool.py context-menu 输出目录 --platform windows`
 - 密码隐藏输入：`--password` 后面不写值，运行时输入不回显
 - 代码分层在 `zipcore/` 包里
+
+
+## v5 新功能
+
+永远无广告、无捆绑、无弹窗。
+
+```bash
+python3 zip_tool.py compress out.zip 文件夹 --workers 4   # 并行压缩
+python3 zip_tool.py compress a.txt.xz a.txt              # 单文件 xz（还有 .gz/.bz2/.zst）
+python3 zip_tool.py convert out.zip out.tar.gz           # 格式转换
+python3 zip_tool.py add out.zip 新文件.txt                # 往包里加文件
+python3 zip_tool.py remove out.zip 旧文件.txt             # 从包里删文件
+```
+
+- 界面支持深色模式和包内文件浏览预览
+- 中文 GBK 文件名的旧 zip 自动修复乱码

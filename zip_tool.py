@@ -2,11 +2,11 @@
 """小狗压缩工具入口：逻辑在 zipcore 包里（core/gui/cli 分层）。"""
 from zipcore.cli import main
 from zipcore.core import *  # noqa: F401,F403
-from zipcore.core import (VERSION, ArchiveEntry, compress, extract,
-                          image_info, inspect_archive, join_parts,
-                          list_contents, preview_entry, safety_report,
-                          sha256_file, smart_extract, split_file,
-                          test_archive, write_context_menu)
+from zipcore.core import (VERSION, ArchiveEntry, compress, convert_archive,
+                          decode_zip_name, extract, image_info, inspect_archive,
+                          join_parts, list_contents, preview_entry,
+                          safety_report, sha256_file, smart_extract, split_file,
+                          test_archive, write_context_menu, zip_add, zip_remove)
 from zipcore.gui import run_gui
 
 if __name__ == "__main__":
