@@ -6,9 +6,10 @@ import getpass
 import sys
 from pathlib import Path
 
-from .core import (VERSION, compress, extract, inspect_archive, join_parts,
-                   list_contents, preview_entry, safety_report, sha256_file,
-                   smart_extract, split_file, test_archive, write_context_menu)
+from .core import (VERSION, compress, convert_archive, extract, inspect_archive,
+                   join_parts, list_contents, preview_entry, safety_report,
+                   sha256_file, smart_extract, split_file, test_archive,
+                   write_context_menu, zip_add, zip_remove)
 from .gui import run_gui
 
 
@@ -21,6 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     p_compress.add_argument("inputs", nargs="+", type=Path, help="要压缩的文件或文件夹")
     p_compress.add_argument("--level", type=int, default=9, help="压缩等级 0-9，默认 9")
     p_compress.add_argument("--password", nargs="?", const="__PROMPT__", help="AES 加密密码；不写值则弹窗式输入，不进命令历史")
+    p_compress.add_argument("--workers", type=int, default=None, help="并行压缩线程数，默认自动，1 为串行")
 
     p_extract = sub.add_parser("extract", help="解压")
     p_extract.add_argument("archive", type=Path)
@@ -61,6 +63,21 @@ def main(argv: list[str] | None = None) -> int:
     p_menu.add_argument("output_dir", type=Path)
     p_menu.add_argument("--platform", choices=["windows", "linux"], default="windows")
 
+    p_convert = sub.add_parser("convert", help="格式转换，如 zip 转 tar.gz")
+    p_convert.add_argument("source", type=Path)
+    p_convert.add_argument("output", type=Path)
+    p_convert.add_argument("--level", type=int, default=9)
+    p_convert.add_argument("--workers", type=int, default=None)
+    p_convert.add_argument("--password", nargs="?", const="__PROMPT__", help="源包密码")
+
+    p_add = sub.add_parser("add", help="往 zip 包里加文件")
+    p_add.add_argument("archive", type=Path)
+    p_add.add_argument("inputs", nargs="+", type=Path)
+
+    p_remove = sub.add_parser("remove", help="从 zip 包里删文件")
+    p_remove.add_argument("archive", type=Path)
+    p_remove.add_argument("names", nargs="+", help="包内文件名")
+
     sub.add_parser("gui", help="打开图形界面")
     sub.add_parser("version", help="显示版本")
 
@@ -69,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         args.password = getpass.getpass("请输入密码（输入时不显示）：")
     try:
         if args.command == "compress":
-            result = compress(args.output, args.inputs, level=args.level, password=args.password)
+            result = compress(args.output, args.inputs, level=args.level, password=args.password, workers=args.workers)
             print(f"压缩完成：{result}（{result.stat().st_size} 字节）")
         elif args.command == "extract":
             result = extract(args.archive, args.output_dir, password=args.password)
@@ -108,6 +125,16 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "context-menu":
             result = write_context_menu(args.output_dir, platform=args.platform)
             print(f"右键菜单文件已生成：{result}")
+        elif args.command == "convert":
+            result = convert_archive(args.source, args.output, password=args.password,
+                                     level=args.level, workers=args.workers)
+            print(f"转换完成：{result}（{result.stat().st_size} 字节）")
+        elif args.command == "add":
+            result = zip_add(args.archive, args.inputs)
+            print(f"已加入，包内现在有：{'、'.join(list_contents(result))}")
+        elif args.command == "remove":
+            result = zip_remove(args.archive, args.names)
+            print(f"已删除，包内现在有：{'、'.join(list_contents(result))}")
         elif args.command == "version":
             print(f"小狗压缩工具 v{VERSION}")
         elif args.command == "gui":
