@@ -108,3 +108,37 @@ class V3Test(unittest.TestCase):
         aes = compress(self.base / "aes.zip", [self.base / "hello.txt"], password="secret123")
         out2 = extract(aes, self.base / "aes-out", password="secret123")
         self.assertEqual((out2 / "hello.txt").read_text(encoding="utf-8"), "你好 v3")
+
+
+class V4Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        (self.base / "a.txt").write_text("A", encoding="utf-8")
+        (self.base / "b.txt").write_text("B", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_progress_and_cancel(self):
+        import threading
+        seen = []
+        archive = compress(
+            self.base / "out.zip",
+            [self.base / "a.txt", self.base / "b.txt"],
+            progress=lambda d, t, n: seen.append((d, t)),
+        )
+        self.assertEqual(seen[-1], (2, 2))
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(InterruptedError):
+            extract(archive, self.base / "out", cancel_event=cancelled)
+
+    def test_image_info_and_context_menu(self):
+        from zip_tool import image_info, write_context_menu
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + (640).to_bytes(4, "big") + (480).to_bytes(4, "big")
+        self.assertIn("640x480", image_info(png))
+        reg = write_context_menu(self.base, platform="windows")
+        self.assertTrue(reg.exists())
+        desktop = write_context_menu(self.base, platform="linux")
+        self.assertTrue(desktop.exists())
