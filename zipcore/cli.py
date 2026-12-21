@@ -1,0 +1,120 @@
+"""命令行层：解析参数，调用 core/gui。"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import sys
+from pathlib import Path
+
+from .core import (VERSION, compress, extract, inspect_archive, join_parts,
+                   list_contents, preview_entry, safety_report, sha256_file,
+                   smart_extract, split_file, test_archive, write_context_menu)
+from .gui import run_gui
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="小狗压缩工具：压缩 / 解压 / 查看")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_compress = sub.add_parser("compress", help="压缩文件或文件夹")
+    p_compress.add_argument("output", type=Path, help="输出压缩包，如 out.zip / out.tar.gz")
+    p_compress.add_argument("inputs", nargs="+", type=Path, help="要压缩的文件或文件夹")
+    p_compress.add_argument("--level", type=int, default=9, help="压缩等级 0-9，默认 9")
+    p_compress.add_argument("--password", nargs="?", const="__PROMPT__", help="AES 加密密码；不写值则弹窗式输入，不进命令历史")
+
+    p_extract = sub.add_parser("extract", help="解压")
+    p_extract.add_argument("archive", type=Path)
+    p_extract.add_argument("output_dir", type=Path)
+    p_extract.add_argument("--password", nargs="?", const="__PROMPT__", help="解压密码；不写值则输入时不回显")
+
+    p_smart = sub.add_parser("smart", help="智能解压（多个顶层文件自动建文件夹）")
+    p_smart.add_argument("archive", type=Path)
+    p_smart.add_argument("output_dir", type=Path)
+    p_smart.add_argument("--password", nargs="?", const="__PROMPT__", help="解压密码；不写值则输入时不回显")
+
+    p_list = sub.add_parser("list", help="查看压缩包内容")
+    p_list.add_argument("archive", type=Path)
+
+    p_info = sub.add_parser("info", help="包内大小、压缩率和安全报告")
+    p_info.add_argument("archive", type=Path)
+
+    p_test = sub.add_parser("test", help="完整性测试")
+    p_test.add_argument("archive", type=Path)
+
+    p_hash = sub.add_parser("hash", help="计算 SHA-256")
+    p_hash.add_argument("file", type=Path)
+
+    p_split = sub.add_parser("split", help="分卷切割")
+    p_split.add_argument("file", type=Path)
+    p_split.add_argument("part_mb", type=float, help="每卷大小（MB）")
+
+    p_join = sub.add_parser("join", help="合并分卷")
+    p_join.add_argument("first_part", type=Path)
+    p_join.add_argument("output", type=Path)
+
+    p_preview = sub.add_parser("preview", help="预览包内文本文件")
+    p_preview.add_argument("archive", type=Path)
+    p_preview.add_argument("name", help="包内文件名")
+    p_preview.add_argument("--password", nargs="?", const="__PROMPT__", help="解压密码")
+
+    p_menu = sub.add_parser("context-menu", help="生成右键菜单安装文件")
+    p_menu.add_argument("output_dir", type=Path)
+    p_menu.add_argument("--platform", choices=["windows", "linux"], default="windows")
+
+    sub.add_parser("gui", help="打开图形界面")
+    sub.add_parser("version", help="显示版本")
+
+    args = parser.parse_args(argv)
+    if getattr(args, "password", None) == "__PROMPT__":
+        args.password = getpass.getpass("请输入密码（输入时不显示）：")
+    try:
+        if args.command == "compress":
+            result = compress(args.output, args.inputs, level=args.level, password=args.password)
+            print(f"压缩完成：{result}（{result.stat().st_size} 字节）")
+        elif args.command == "extract":
+            result = extract(args.archive, args.output_dir, password=args.password)
+            print(f"解压完成：{result}")
+        elif args.command == "smart":
+            result = smart_extract(args.archive, args.output_dir, password=args.password)
+            print(f"智能解压完成：{result}")
+        elif args.command == "list":
+            for name in list_contents(args.archive):
+                print(name)
+        elif args.command == "info":
+            entries = inspect_archive(args.archive)
+            total = sum(e.size for e in entries)
+            packed = args.archive.stat().st_size
+            print(f"文件数：{len(entries)}，解压后：{total} 字节，压缩包：{packed} 字节")
+            for e in entries:
+                print(f"  {e.name}  {e.size} -> {e.compressed} 字节")
+            problems = safety_report(args.archive)
+            print("安全检查：" + ("；".join(problems) if problems else "没发现问题 ✅"))
+        elif args.command == "test":
+            ok = test_archive(args.archive)
+            print("完整性测试：" + ("通过 ✅" if ok else "失败 ❌"))
+            return 0 if ok else 1
+        elif args.command == "hash":
+            print(sha256_file(args.file))
+        elif args.command == "split":
+            parts = split_file(args.file, args.part_mb)
+            print(f"分卷完成：{len(parts)} 卷")
+            for part in parts:
+                print(f"  {part}")
+        elif args.command == "join":
+            result = join_parts(args.first_part, args.output)
+            print(f"合并完成：{result}（{result.stat().st_size} 字节）")
+        elif args.command == "preview":
+            print(preview_entry(args.archive, args.name, password=args.password))
+        elif args.command == "context-menu":
+            result = write_context_menu(args.output_dir, platform=args.platform)
+            print(f"右键菜单文件已生成：{result}")
+        elif args.command == "version":
+            print(f"小狗压缩工具 v{VERSION}")
+        elif args.command == "gui":
+            return run_gui()
+    except (FileNotFoundError, ValueError, InterruptedError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
