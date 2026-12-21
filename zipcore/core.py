@@ -15,6 +15,8 @@
     python3 zip_tool.py split 大文件.zip 10         # 按 10MB 分卷
     python3 zip_tool.py join 大文件.zip.001 输出.zip
     python3 zip_tool.py gui
+    python3 zip_tool.py repair 损坏.zip 抢救.zip   # 中央目录损坏时抢救条目
+    python3 zip_tool.py batch-extract 输出目录 包1.zip 包2.tar.gz
 """
 
 from __future__ import annotations
@@ -24,7 +26,9 @@ import gzip
 import hashlib
 import lzma
 import os
+import re
 import shutil
+import stat
 import struct
 import tempfile
 import threading
@@ -36,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "5.0.0"
+VERSION = "5.1.0"
 # 解压安全上限：防压缩炸弹把磁盘写满
 MAX_EXTRACT_BYTES = 20 * 1024**3
 MAX_EXTRACT_FILES = 100_000
@@ -51,11 +55,15 @@ def _is_7z(path: Path) -> bool:
     return path.suffix.lower() == ".7z"
 
 
+class MissingDependencyError(ValueError):
+    """缺可选依赖：和"包损坏"区分开，提示用户装包而不是误报损坏。"""
+
+
 def _require(module: str, package: str):
     try:
         return __import__(module)
     except ImportError as exc:
-        raise ValueError(
+        raise MissingDependencyError(
             f"这个功能需要安装 {package}：pip install {package}"
         ) from exc
 
@@ -84,11 +92,11 @@ def _is_tar(path: Path) -> bool:
 
 
 _SINGLE_SUFFIXES = {".gz": "gzip", ".bz2": "bzip2", ".xz": "xz",
-                    ".zst": "zstd", ".zstd": "zstd"}
+                    ".zst": "zstd", ".zstd": "zstd", ".br": "brotli"}
 
 
 def _single_format(path: Path) -> str | None:
-    """单文件压缩格式（.gz/.bz2/.xz/.zst），tar 复合后缀不算。"""
+    """单文件压缩格式（.gz/.bz2/.xz/.zst/.br），tar 复合后缀不算。"""
     if _is_tar(path):
         return None
     return _SINGLE_SUFFIXES.get(path.suffix.lower())
@@ -119,6 +127,71 @@ def decode_zip_name(info: zipfile.ZipInfo) -> str:
     return name
 
 
+class _BrotliWriter:
+    """brotli 流式写入：接口与 gzip.open 的文件对象保持一致。"""
+
+    def __init__(self, path: Path, level: int):
+        brotli = _require("brotli", "brotli")  # 先确认装了，再建文件
+        self._fh = path.open("wb")
+        # 本工具等级 0-9，brotli quality 0-11，按比例映射
+        self._comp = brotli.Compressor(quality=round(level * 11 / 9))
+
+    def write(self, data: bytes) -> int:
+        chunk = self._comp.process(data)
+        if chunk:
+            self._fh.write(chunk)
+        return len(data)
+
+    def close(self) -> None:
+        try:
+            tail = self._comp.finish()
+            if tail:
+                self._fh.write(tail)
+        finally:
+            self._fh.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class _BrotliReader:
+    """brotli 流式读取；数据截断/损坏时明确报错，不静默返回半截内容。"""
+
+    def __init__(self, path: Path):
+        brotli = _require("brotli", "brotli")
+        self._fh = path.open("rb")
+        self._decomp = brotli.Decompressor()
+        self._buffer = b""
+        self._input_done = False
+
+    def read(self, size: int = -1) -> bytes:
+        while not self._input_done and (size < 0 or len(self._buffer) < size):
+            chunk = self._fh.read(64 * 1024)
+            if not chunk:
+                self._input_done = True
+                if not self._decomp.is_finished():
+                    raise ValueError("brotli 数据损坏或被截断，无法完整解压")
+                break
+            self._buffer += self._decomp.process(chunk)
+        if size < 0:
+            data, self._buffer = self._buffer, b""
+        else:
+            data, self._buffer = self._buffer[:size], self._buffer[size:]
+        return data
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 def _open_single_read(path: Path):
     fmt = _single_format(path)
     if fmt == "gzip":
@@ -130,6 +203,8 @@ def _open_single_read(path: Path):
     if fmt == "zstd":
         zstandard = _require("zstandard", "zstandard")
         return zstandard.open(path, "rb")
+    if fmt == "brotli":
+        return _BrotliReader(path)
     raise ValueError(f"不是单文件压缩格式：{path}")
 
 
@@ -146,6 +221,8 @@ def _open_single_write(path: Path, level: int):
         zstandard = _require("zstandard", "zstandard")
         cctx = zstandard.ZstdCompressor(level=max(1, level * 2))
         return zstandard.open(path, "wb", cctx=cctx)
+    if fmt == "brotli":
+        return _BrotliWriter(path, level)
     raise ValueError(f"不是单文件压缩格式：{path}")
 
 
@@ -224,9 +301,9 @@ def compress(output: Path, inputs: list[Path], level: int = 9, password: str | N
 
     if _single_format(output):
         if password:
-            raise ValueError("gzip/xz/bzip2/zstd 不支持密码加密，请用 .zip 或 .7z")
+            raise ValueError("gzip/bzip2/xz/zstd/brotli 不支持密码加密，请用 .zip 或 .7z")
         if len(inputs) != 1 or inputs[0].is_dir():
-            raise ValueError("gzip/xz/bzip2/zstd 只能压缩单个文件；多个文件请先打包成 .tar 再压缩，或用 .zip")
+            raise ValueError("gzip/bzip2/xz/zstd/brotli 只能压缩单个文件；多个文件请先打包成 .tar 再压缩，或用 .zip")
         _check_cancel(cancel_event)
         with inputs[0].open("rb") as src, _open_single_write(output, level) as dst:
             shutil.copyfileobj(src, dst, 1024 * 1024)
@@ -285,7 +362,7 @@ def compress(output: Path, inputs: list[Path], level: int = 9, password: str | N
             for item in inputs:
                 tf.add(item, arcname=item.name)
     else:
-        raise ValueError("输出文件后缀必须是 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz 或 .zst")
+        raise ValueError("输出文件后缀必须是 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst 或 .br")
     return output
 
 
@@ -310,7 +387,7 @@ def extract(archive: Path, output_dir: Path, password: str | None = None,
 
     if _single_format(archive):
         if password:
-            raise ValueError("gzip/xz/bzip2/zstd 没有密码，请去掉 --password")
+            raise ValueError("gzip/bzip2/xz/zstd/brotli 没有密码，请去掉 --password")
         _check_cancel(cancel_event)
         target = _safe_target(output_dir, _single_stem(archive))
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -348,8 +425,10 @@ def extract(archive: Path, output_dir: Path, password: str | None = None,
     elif _is_7z(archive):
         py7zr = _require("py7zr", "py7zr")
         with py7zr.SevenZipFile(archive, "r", password=password) as zf:
-            for name in zf.getnames():
-                _safe_target(output_dir, name)
+            for entry in zf.list():
+                _safe_target(output_dir, entry.filename)
+                if getattr(entry, "is_symlink", False):
+                    raise ValueError(f"不安全的链接，已拒绝解压：{entry.filename}")
             zf.extractall(path=output_dir)
     elif _is_zip(archive):
         # AES 加密的 zip 需要 pyzipper；普通 zip 用标准库
@@ -363,6 +442,8 @@ def extract(archive: Path, output_dir: Path, password: str | None = None,
             for index, info in enumerate(infos, 1):
                 _check_cancel(cancel_event)
                 name = decode_zip_name(info)
+                if info.create_system == 3 and stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError(f"不安全的链接，已拒绝解压：{name}")
                 target = _safe_target(output_dir, name)
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
@@ -380,7 +461,7 @@ def extract(archive: Path, output_dir: Path, password: str | None = None,
                     raise ValueError(f"不安全的链接，已拒绝解压：{member.name}")
             tf.extractall(output_dir, filter="data")
     else:
-        raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.rar、.iso")
+        raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.br、.rar、.iso")
     return output_dir
 
 
@@ -394,6 +475,7 @@ class ArchiveEntry:
     size: int          # 解压后大小
     compressed: int    # 压缩后大小（tar 无单文件压缩大小时等于 size）
     is_dir: bool = False
+    is_link: bool = False  # 符号链接/硬链接条目：解压可能逃逸，一律拒绝
 
 
 def inspect_archive(archive: Path) -> list[ArchiveEntry]:
@@ -403,7 +485,12 @@ def inspect_archive(archive: Path) -> list[ArchiveEntry]:
     if _is_zip(archive):
         with zipfile.ZipFile(archive) as zf:
             return [
-                ArchiveEntry(decode_zip_name(i), i.file_size, i.compress_size, i.is_dir())
+                ArchiveEntry(
+                    decode_zip_name(i), i.file_size, i.compress_size, i.is_dir(),
+                    # Unix 符号链接在 zip 里是 mode 为 S_IFLNK 的条目，内容是目标路径
+                    i.create_system == 3
+                    and stat.S_ISLNK(i.external_attr >> 16),
+                )
                 for i in zf.infolist()
             ]
     if _single_format(archive):
@@ -424,28 +511,19 @@ def inspect_archive(archive: Path) -> list[ArchiveEntry]:
                     i.uncompressed or 0,
                     i.compressed or 0,
                     bool(i.is_directory),
+                    bool(getattr(i, "is_symlink", False)),
                 )
                 for i in zf.list()
             ]
-    if _single_format(archive):
-        if password:
-            raise ValueError("gzip/xz/bzip2/zstd 没有密码，请去掉 --password")
-        _check_cancel(cancel_event)
-        target = _safe_target(output_dir, _single_stem(archive))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with _open_single_read(archive) as src, target.open("wb") as dst:
-            while True:
-                _check_cancel(cancel_event)
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                dst.write(chunk)
-        _report(progress, 1, 1, target.name)
-    elif _is_rar(archive):
+    if _is_rar(archive):
         rarfile = _require("rarfile", "rarfile（还需要系统装 unrar）")
         with rarfile.RarFile(archive) as rf:
             return [
-                ArchiveEntry(i.filename, i.file_size, i.compress_size, i.isdir())
+                ArchiveEntry(
+                    i.filename, i.file_size, i.compress_size, i.isdir(),
+                    bool(i.is_symlink()) if callable(getattr(i, "is_symlink", None))
+                    else bool(getattr(i, "is_symlink", False)),
+                )
                 for i in rf.infolist()
             ]
     if _is_iso(archive):
@@ -469,10 +547,11 @@ def inspect_archive(archive: Path) -> list[ArchiveEntry]:
     if _is_tar(archive):
         with tarfile.open(archive) as tf:
             return [
-                ArchiveEntry(m.name, m.size, m.size, m.isdir())
+                ArchiveEntry(m.name, m.size, m.size, m.isdir(),
+                             m.issym() or m.islnk())
                 for m in tf.getmembers()
             ]
-    raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.rar、.iso")
+    raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.br、.rar、.iso")
 
 
 def safety_report(archive: Path) -> list[str]:
@@ -492,6 +571,8 @@ def safety_report(archive: Path) -> list[str]:
         name = e.name.replace("\\", "/")
         if name.startswith("/") or ".." in Path(name).parts:
             problems.append(f"危险路径：{e.name}")
+        if e.is_link:
+            problems.append(f"链接条目（解压可能逃逸输出目录）：{e.name}")
         if name.lower() in seen:
             problems.append(f"重复文件名：{e.name}")
         seen.add(name.lower())
@@ -515,6 +596,8 @@ def test_archive(archive: Path) -> bool:
                 while fh.read(1024 * 1024):
                     pass
             return True
+        except MissingDependencyError:
+            raise  # 缺可选依赖（如 brotli）要明确提示，不是包损坏
         except Exception:  # noqa: BLE001 - 损坏的单文件包
             return False
     if _is_rar(archive) or _is_iso(archive):
@@ -529,7 +612,7 @@ def test_archive(archive: Path) -> bool:
                     while handle.read(1024 * 1024):
                         pass
             return True
-    raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.rar、.iso")
+    raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.br、.rar、.iso")
 
 
 def sha256_file(path: Path) -> str:
@@ -542,6 +625,19 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _archive_stem(archive: Path) -> str:
+    """压缩包去掉格式后缀后的名字，用作智能解压/批量解压的子目录名。"""
+    stem = archive.name
+    for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar",
+                   ".7z", ".gz", ".bz2", ".xz", ".zst", ".zstd", ".br",
+                   ".rar", ".iso"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    stem = Path(stem).name.strip()
+    return stem if stem not in ("", ".", "..") else "archive"
+
+
 def smart_extract(archive: Path, output_dir: Path, password: str | None = None,
                   progress=None, cancel_event=None) -> Path:
     """智能解压：包里只有一个顶层条目就直接解；多个就建同名文件夹再解。"""
@@ -549,12 +645,7 @@ def smart_extract(archive: Path, output_dir: Path, password: str | None = None,
     tops = {name.split("/")[0] for name in entries if name}
     if len(tops) <= 1:
         return extract(archive, output_dir, password=password, progress=progress, cancel_event=cancel_event)
-    stem = archive.name
-    for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar", ".7z", ".gz", ".bz2", ".xz", ".zst", ".zstd", ".rar", ".iso"):
-        if stem.lower().endswith(suffix):
-            stem = stem[: -len(suffix)]
-            break
-    target = output_dir / stem
+    target = output_dir / _archive_stem(archive)
     return extract(archive, target, password=password, progress=progress, cancel_event=cancel_event)
 
 
@@ -623,7 +714,7 @@ def preview_entry(archive: Path, name: str, limit: int = 2000,
     elif _is_7z(archive):
         raise ValueError("7z 预览请先解压，或用 info 查看包内列表")
     else:
-        raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst")
+        raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.br")
     info = image_info(data)
     if info:
         return info + f"，{len(data)} 字节"
@@ -705,7 +796,7 @@ def convert_archive(source: Path, output: Path, password: str | None = None,
         if not items:
             raise ValueError("源压缩包是空的，没法转换")
         if _single_format(output) and (len(items) != 1 or items[0].is_dir()):
-            raise ValueError("目标是 gzip/xz/bzip2/zstd，只能装单个文件；源包里有多个文件，请转成 .zip/.tar.gz/.7z")
+            raise ValueError("目标是 gzip/bzip2/xz/zstd/brotli，只能装单个文件；源包里有多个文件，请转成 .zip/.tar.gz/.7z")
         staging = Path(tmp) / ("converted" + "".join(output.suffixes))
         compress(staging, items, level=level, password=new_password,
                  progress=progress, cancel_event=cancel_event, workers=workers)
@@ -765,3 +856,233 @@ def zip_remove(archive: Path, names: list[str]) -> Path:
     if not names:
         raise ValueError("至少要给一个要删除的包内文件名")
     return _rewrite_zip(archive, [], set(names))
+
+
+@dataclass
+class RepairResult:
+    """zip 抢救结果：抢救/跳过数量与名单。"""
+
+    output: Path
+    rescued: int
+    skipped: int
+    names: list[str]
+    skipped_names: list[str]
+
+
+def _decode_local_name(raw: bytes, flags: int) -> str:
+    """本地文件头里的条目名解码：UTF-8 标志优先，否则试 GBK（旧中文 zip）。"""
+    if flags & 0x800:
+        return raw.decode("utf-8", errors="replace")
+    if all(byte < 0x80 for byte in raw):
+        return raw.decode("ascii")
+    try:
+        decoded = raw.decode("gbk")
+    except UnicodeDecodeError:
+        return raw.decode("cp437", errors="replace")
+    if any("\u4e00" <= ch <= "\u9fff" for ch in decoded):
+        return decoded
+    return raw.decode("cp437", errors="replace")
+
+
+def _is_unsafe_entry_name(name: str) -> bool:
+    """抢救时绝不放行的名字：绝对路径、盘符、.. 穿越（含反斜杠写法）。"""
+    if not name or "\x00" in name:
+        return True
+    if name.startswith(("/", "\\")) or re.match(r"^[a-zA-Z]:", name):
+        return True
+    return ".." in re.split(r"[/\\]", name)
+
+
+def _try_decompress_entry(method: int, data: bytes,
+                          limit: int) -> tuple[bytes, int]:
+    """解压一个 zip 条目的数据，返回 (内容, 实际消耗的压缩字节数)。
+
+    只支持 stored/deflate/bzip2；其余方法（LZMA/PPMd/加密等）抛 ValueError，
+    由调用方计为跳过。limit 是解压后大小上限，防抢救出压缩炸弹。
+    """
+    if method == zipfile.ZIP_STORED:
+        if len(data) > limit:
+            raise ValueError("条目过大")
+        return data, len(data)
+    if method == zipfile.ZIP_DEFLATED:
+        decomp = zlib.decompressobj(-15)
+    elif method == zipfile.ZIP_BZIP2:
+        decomp = bz2.BZ2Decompressor()
+    else:
+        raise ValueError(f"不支持的压缩方法 {method}")
+    content = decomp.decompress(data, limit + 1)
+    if len(content) > limit:
+        raise ValueError("条目解压后过大")
+    if not decomp.eof:
+        raise ValueError("条目数据不完整（被截断）")
+    return content, len(data) - len(decomp.unused_data)
+
+
+def repair_zip(source: Path, output: Path) -> RepairResult:
+    """抢救中央目录损坏/截断的 zip：扫描本地文件头，逐个验证后重写新 zip。
+
+    学 Bandizip Pro 的压缩包修复：不依赖中央目录，只认本地文件头；
+    每个条目都要通过解压 + CRC + 大小校验才抢救，损坏/加密/路径穿越/
+    重复条目跳过并计数，绝不崩溃、绝不把穿越条目写进新包。
+    限制：整包读入内存；只抢救 stored/deflate/bzip2 条目；
+    本地头本身损坏的条目无法抢救。没有可抢救条目时仍写出合法空 zip。
+    """
+    if not source.exists():
+        raise FileNotFoundError(f"找不到压缩包：{source}")
+    if source.resolve() == output.resolve():
+        raise ValueError("抢救输出不能覆盖源文件，请换一个输出路径")
+    data = source.read_bytes()
+    rescued_entries: list[tuple[str, bytes]] = []
+    skipped_names: list[str] = []
+    seen: set[str] = set()
+    total_rescued = 0
+    pos = 0
+    while True:
+        idx = data.find(b"PK\x03\x04", pos)
+        if idx < 0:
+            break
+        if idx + 30 > len(data):
+            skipped_names.append(f"偏移 {idx} 处的残缺条目")
+            break
+        (_sig, _ver, flags, method, _time, _date, crc, csize, usize,
+         name_len, extra_len) = struct.unpack_from("<IHHHHHIIIHH", data, idx)
+        name_start = idx + 30
+        data_start = name_start + name_len + extra_len
+        if data_start > len(data):
+            skipped_names.append(f"偏移 {idx} 处的残缺条目")
+            pos = idx + 4
+            continue
+        name = _decode_local_name(data[name_start:name_start + name_len], flags)
+        # ZIP64 扩展字段：大小为 0xFFFFFFFF 时真值在 extra 里（先 usize 后 csize）
+        extra = data[name_start + name_len:data_start]
+        offset = 0
+        while offset + 4 <= len(extra):
+            tag, size = struct.unpack_from("<HH", extra, offset)
+            body = extra[offset + 4:offset + 4 + size]
+            if tag == 0x0001:
+                cursor = 0
+                if usize == 0xFFFFFFFF and cursor + 8 <= len(body):
+                    usize = struct.unpack_from("<Q", body, cursor)[0]
+                    cursor += 8
+                if csize == 0xFFFFFFFF and cursor + 8 <= len(body):
+                    csize = struct.unpack_from("<Q", body, cursor)[0]
+            offset += 4 + size
+        has_descriptor = bool(flags & 0x08)  # 数据描述符：本地头大小可能为 0
+        size_known = csize > 0 or not has_descriptor
+        # 结构完整时失败也跳过整个条目，避免把压缩数据里的 PK 误认成新条目
+        jump = data_start + csize if size_known and data_start + csize <= len(data) else idx + 4
+        try:
+            if flags & 0x1:
+                raise ValueError("加密条目无法抢救")
+            if _is_unsafe_entry_name(name):
+                raise ValueError("路径穿越条目拒绝抢救")
+            clean = name.replace("\\", "/")
+            if clean.lower() in seen:
+                raise ValueError("重复条目")
+            if clean.endswith("/"):
+                content, next_pos = b"", data_start + (csize if size_known else 0)
+            elif size_known:
+                if data_start + csize > len(data):
+                    raise ValueError("条目数据被截断")
+                content, consumed = _try_decompress_entry(
+                    method, data[data_start:data_start + csize],
+                    min(usize, MAX_EXTRACT_BYTES) if usize else MAX_EXTRACT_BYTES)
+                if consumed != csize:
+                    raise ValueError("条目压缩数据长度对不上")
+                next_pos = data_start + csize
+                if has_descriptor:  # 跳过数据描述符（带/不带签名）
+                    if data[next_pos:next_pos + 4] == b"PK\x07\x08":
+                        next_pos += 16
+                    elif next_pos + 12 <= len(data) and struct.unpack_from(
+                            "<III", data, next_pos) == (crc, csize, usize):
+                        next_pos += 12
+            else:
+                # 流式写入的 zip：本地头没写大小，靠解压器自己判断数据在哪结束
+                if method == zipfile.ZIP_STORED:
+                    raise ValueError("无大小信息的 stored 条目无法确定边界")
+                content, consumed = _try_decompress_entry(
+                    method, data[data_start:], MAX_EXTRACT_BYTES)
+                next_pos = data_start + consumed
+                desc = next_pos + 4 if data[next_pos:next_pos + 4] == b"PK\x07\x08" else next_pos
+                if desc + 12 <= len(data):
+                    desc_crc, _desc_csize, _desc_usize = struct.unpack_from(
+                        "<III", data, desc)
+                    if desc_crc:
+                        crc = desc_crc
+                    next_pos = desc + 12
+            if usize and len(content) != usize:
+                raise ValueError("条目大小对不上")
+            if crc and zlib.crc32(content) != crc:
+                raise ValueError("条目 CRC 校验失败")
+            if total_rescued + len(content) > MAX_EXTRACT_BYTES:
+                raise ValueError("抢救总量超过安全上限")
+            seen.add(clean.lower())
+            rescued_entries.append((clean, content))
+            total_rescued += len(content)
+            pos = next_pos
+        except Exception:  # noqa: BLE001 - 单个条目损坏只跳过，不中断抢救
+            skipped_names.append(name or f"偏移 {idx} 处的条目")
+            pos = jump
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in rescued_entries:
+            zf.writestr(name, content)
+    names = [name for name, _ in rescued_entries]
+    return RepairResult(output, len(names), len(skipped_names),
+                        names, skipped_names)
+
+
+@dataclass
+class BatchResult:
+    """批量解压中单个包的结果。"""
+
+    archive: Path
+    ok: bool
+    output_dir: Path | None = None
+    error: str = ""
+
+
+def batch_extract(archives: list[Path], output_dir: Path,
+                  password: str | None = None, progress=None,
+                  cancel_event=None) -> list[BatchResult]:
+    """批量智能解压（学 PeaZip）：每个包解到 output_dir 下各自的子目录。
+
+    子目录名取包名去后缀；同名冲突自动加 -2/-3。单个包失败（损坏、
+    不存在、安全检查不过）只记录不中断，其余继续解。
+    """
+    if not archives:
+        raise ValueError("至少要给一个压缩包")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    used: set[str] = set()
+    results: list[BatchResult] = []
+    for archive in archives:
+        _check_cancel(cancel_event)
+        stem = _archive_stem(archive)
+        candidate, number = stem, 2
+        while candidate.lower() in used or (
+                (output_dir / candidate).exists()
+                and not ((output_dir / candidate).is_dir()
+                         and not any((output_dir / candidate).iterdir()))):
+            candidate = f"{stem}-{number}"
+            number += 1
+        used.add(candidate.lower())
+        target = output_dir / candidate
+        try:
+            entries = [e.name.replace("\\", "/").strip("/")
+                       for e in inspect_archive(archive)]
+            tops = {name.split("/")[0] for name in entries if name}
+            if tops == {candidate} and any("/" in e for e in entries):
+                # 包内只有一个与子目录同名的顶层文件夹：直接解，不套娃
+                # （单文件包如 .br 内层是文件不是文件夹，不能走这条）
+                extract(archive, output_dir, password=password,
+                        progress=progress, cancel_event=cancel_event)
+            else:
+                extract(archive, target, password=password,
+                        progress=progress, cancel_event=cancel_event)
+            results.append(BatchResult(archive, True, target))
+        except InterruptedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单包失败不中断批量
+            results.append(BatchResult(
+                archive, False, None, str(exc) or exc.__class__.__name__))
+    return results

@@ -4,12 +4,15 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
-from .core import (VERSION, compress, convert_archive, extract, inspect_archive,
-                   join_parts, list_contents, preview_entry, safety_report,
-                   sha256_file, smart_extract, split_file, test_archive,
-                   write_context_menu, zip_add, zip_remove)
+from .core import (VERSION, batch_extract, compress, convert_archive, extract,
+                   inspect_archive, join_parts, list_contents, preview_entry,
+                   repair_zip, safety_report, sha256_file, smart_extract,
+                   split_file, test_archive, write_context_menu, zip_add,
+                   zip_remove)
 from .gui import run_gui
 
 
@@ -78,6 +81,15 @@ def main(argv: list[str] | None = None) -> int:
     p_remove.add_argument("archive", type=Path)
     p_remove.add_argument("names", nargs="+", help="包内文件名")
 
+    p_repair = sub.add_parser("repair", help="抢救中央目录损坏/截断的 zip")
+    p_repair.add_argument("archive", type=Path, help="损坏的 zip")
+    p_repair.add_argument("output", type=Path, help="抢救出的新 zip")
+
+    p_batch = sub.add_parser("batch-extract", help="批量智能解压，每个包一个子目录")
+    p_batch.add_argument("output_dir", type=Path)
+    p_batch.add_argument("archives", nargs="+", type=Path, help="要解压的压缩包")
+    p_batch.add_argument("--password", nargs="?", const="__PROMPT__", help="解压密码；不写值则输入时不回显")
+
     sub.add_parser("gui", help="打开图形界面")
     sub.add_parser("version", help="显示版本")
 
@@ -135,11 +147,29 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "remove":
             result = zip_remove(args.archive, args.names)
             print(f"已删除，包内现在有：{'、'.join(list_contents(result))}")
+        elif args.command == "repair":
+            result = repair_zip(args.archive, args.output)
+            print(f"抢救完成：成功 {result.rescued} 个，跳过 {result.skipped} 个 -> {result.output}")
+            for name in result.skipped_names:
+                print(f"  跳过：{name}")
+            return 0 if result.rescued else 1
+        elif args.command == "batch-extract":
+            results = batch_extract(args.archives, args.output_dir, password=args.password)
+            failed = 0
+            for item in results:
+                if item.ok:
+                    print(f"✅ {item.archive} -> {item.output_dir}")
+                else:
+                    failed += 1
+                    print(f"❌ {item.archive}：{item.error}")
+            print(f"批量解压完成：成功 {len(results) - failed} 个，失败 {failed} 个")
+            return 1 if failed else 0
         elif args.command == "version":
             print(f"小狗压缩工具 v{VERSION}")
         elif args.command == "gui":
             return run_gui()
-    except (FileNotFoundError, ValueError, InterruptedError) as exc:
+    except (FileNotFoundError, ValueError, InterruptedError, OSError,
+            zipfile.BadZipFile, tarfile.TarError, EOFError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     return 0

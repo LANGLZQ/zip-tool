@@ -12,7 +12,7 @@ THEMES = {
     "light": {"bg": "#f5f5f5", "fg": "#222222", "entry_bg": "#ffffff"},
     "dark": {"bg": "#23272e", "fg": "#e8e8e8", "entry_bg": "#333842"},
 }
-ARCHIVE_TYPES = [("压缩包", "*.zip *.7z *.tar *.tar.gz *.tgz *.gz *.bz2 *.xz *.zst *.rar *.iso"),
+ARCHIVE_TYPES = [("压缩包", "*.zip *.7z *.tar *.tar.gz *.tgz *.gz *.bz2 *.xz *.zst *.br *.rar *.iso"),
                  ("所有文件", "*.*")]
 
 
@@ -215,7 +215,7 @@ def run_gui() -> int:
     if has_dnd:
         def on_drop(event) -> None:  # noqa: ANN001 - tkinter 事件
             paths = [Path(x) for x in root.tk.splitlist(event.data)]
-            archives = [x for x in paths if x.suffix.lower() in {".zip", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".rar", ".iso"}]
+            archives = [x for x in paths if x.suffix.lower() in {".zip", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".br", ".rar", ".iso"}]
             try:
                 if archives and len(paths) == 1:
                     out = filedialog.askdirectory(title="选择解压目录")
