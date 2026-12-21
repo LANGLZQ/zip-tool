@@ -1,5 +1,14 @@
 # 更新日志
 
+## v4.0.0 · 2026-12-21
+- 界面：进度条、取消任务、密码输入框；图片预览识别 PNG/GIF/JPEG 尺寸
+- 格式：RAR 解压（rarfile+unrar）、ISO 查看/解压（pycdlib）
+- 右键菜单：context-menu 生成 Windows .reg / Linux .desktop
+- 密码安全：--password 不写值时隐藏输入，不进命令历史；界面密码框遮蔽
+- 代码分层：zipcore/core.py、gui.py、cli.py，zip_tool.py 只做入口
+- 打包验证：本地 PyInstaller 打包成功并运行 version 正常；GitHub Actions 自动打包三平台
+
+
 ## v3.0.0 · 2026-12-21
 - 7z 格式：创建/解压/列表/测试，支持密码加密（py7zr）
 - ZIP AES-256 密码加密（pyzipper），密码不进日志

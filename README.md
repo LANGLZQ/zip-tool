@@ -68,3 +68,11 @@ python3 zip_tool.py preview 压缩包.zip 文件名.txt
 
 - 图形界面支持拖拽（需 tkinterdnd2）：拖文件进来压缩，拖压缩包进来智能解压
 - 打包成双击软件：`python3 build.py`（Windows 产出 exe）；GitHub Actions 也会自动打包 Windows/macOS/Linux 版，见 Actions 页面的成品下载
+
+## v4 新功能
+
+- 界面进度条、取消、密码框；图片尺寸预览
+- RAR 解压、ISO 查看/解压（可选依赖）
+- 右键菜单：`python3 zip_tool.py context-menu 输出目录 --platform windows`
+- 密码隐藏输入：`--password` 后面不写值，运行时输入不回显
+- 代码分层在 `zipcore/` 包里

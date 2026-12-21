@@ -2,3 +2,5 @@
 py7zr>=0.20        # 7z 创建/解压/加密
 pyzipper>=0.3      # ZIP AES-256 密码加密
 tkinterdnd2>=0.3   # 图形界面拖拽（可选）
+rarfile>=4.0       # RAR 解压（还需要系统装 unrar）
+pycdlib>=1.14      # ISO 查看/解压
