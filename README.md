@@ -44,3 +44,27 @@ python3 zip_tool.py join 大文件.zip.001 输出.zip
 python3 zip_tool.py compress 输出.zip 文件 --level 6
 python3 zip_tool.py version
 ```
+
+## v3 新功能
+
+先装可选依赖（基础功能不装也能跑）：
+
+```bash
+pip install -r requirements.txt
+```
+
+```bash
+# 7z 压缩（可带密码）
+python3 zip_tool.py compress 输出.7z 文件夹 --password 你的密码
+python3 zip_tool.py extract 输出.7z 输出目录 --password 你的密码
+
+# ZIP AES-256 密码加密
+python3 zip_tool.py compress 输出.zip 文件 --password 你的密码
+python3 zip_tool.py extract 输出.zip 输出目录 --password 你的密码
+
+# 预览包内文本
+python3 zip_tool.py preview 压缩包.zip 文件名.txt
+```
+
+- 图形界面支持拖拽（需 tkinterdnd2）：拖文件进来压缩，拖压缩包进来智能解压
+- 打包成双击软件：`python3 build.py`（Windows 产出 exe）；GitHub Actions 也会自动打包 Windows/macOS/Linux 版，见 Actions 页面的成品下载

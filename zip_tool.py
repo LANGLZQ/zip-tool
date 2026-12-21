@@ -27,7 +27,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 # 解压安全上限：防压缩炸弹把磁盘写满
 MAX_EXTRACT_BYTES = 20 * 1024**3
 MAX_EXTRACT_FILES = 100_000
@@ -38,12 +38,25 @@ def _is_zip(path: Path) -> bool:
     return path.suffix.lower() == ".zip"
 
 
+def _is_7z(path: Path) -> bool:
+    return path.suffix.lower() == ".7z"
+
+
+def _require(module: str, package: str):
+    try:
+        return __import__(module)
+    except ImportError as exc:
+        raise ValueError(
+            f"这个功能需要安装 {package}：pip install {package}"
+        ) from exc
+
+
 def _is_tar(path: Path) -> bool:
     name = path.name.lower()
     return name.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"))
 
 
-def compress(output: Path, inputs: list[Path], level: int = 9) -> Path:
+def compress(output: Path, inputs: list[Path], level: int = 9, password: str | None = None) -> Path:
     """把文件/文件夹压缩到 output，自动按后缀选格式。"""
     if not inputs:
         raise ValueError("至少要给一个要压缩的文件或文件夹")
@@ -52,7 +65,26 @@ def compress(output: Path, inputs: list[Path], level: int = 9) -> Path:
             raise FileNotFoundError(f"找不到：{item}")
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    if _is_zip(output):
+    if _is_7z(output):
+        py7zr = _require("py7zr", "py7zr")
+        with py7zr.SevenZipFile(output, "w", password=password) as archive:
+            for item in inputs:
+                archive.writeall(item, arcname=item.name)
+    elif _is_zip(output) and password:
+        pyzipper = _require("pyzipper", "pyzipper")
+        with pyzipper.AESZipFile(
+            output, "w", compression=pyzipper.ZIP_DEFLATED,
+            encryption=pyzipper.WZ_AES,
+        ) as zf:
+            zf.setpassword(password.encode())
+            for item in inputs:
+                if item.is_dir():
+                    for file in sorted(item.rglob("*")):
+                        if file.is_file():
+                            zf.write(file, arcname=Path(item.name) / file.relative_to(item))
+                else:
+                    zf.write(item, arcname=item.name)
+    elif _is_zip(output):
         level = max(0, min(9, level))
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level) as zf:
             for item in inputs:
@@ -63,6 +95,8 @@ def compress(output: Path, inputs: list[Path], level: int = 9) -> Path:
                 else:
                     zf.write(item, arcname=item.name)
     elif _is_tar(output):
+        if password:
+            raise ValueError("tar 格式不支持密码加密，请用 .zip 或 .7z")
         mode = "w:gz" if output.name.lower().endswith((".tar.gz", ".tgz")) else "w"
         if output.name.lower().endswith(".tar.bz2"):
             mode = "w:bz2"
@@ -72,7 +106,7 @@ def compress(output: Path, inputs: list[Path], level: int = 9) -> Path:
             for item in inputs:
                 tf.add(item, arcname=item.name)
     else:
-        raise ValueError("输出文件后缀必须是 .zip、.tar、.tar.gz 或 .tgz")
+        raise ValueError("输出文件后缀必须是 .zip、.7z、.tar、.tar.gz 或 .tgz")
     return output
 
 
@@ -85,7 +119,7 @@ def _safe_target(base: Path, member_name: str) -> Path:
     return target
 
 
-def extract(archive: Path, output_dir: Path) -> Path:
+def extract(archive: Path, output_dir: Path, password: str | None = None) -> Path:
     """解压到 output_dir，带路径穿越防护。"""
     if not archive.exists():
         raise FileNotFoundError(f"找不到压缩包：{archive}")
@@ -94,11 +128,23 @@ def extract(archive: Path, output_dir: Path) -> Path:
         raise ValueError("安全检查未通过：" + "；".join(problems))
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if _is_zip(archive):
-        with zipfile.ZipFile(archive) as zf:
+    if _is_7z(archive):
+        py7zr = _require("py7zr", "py7zr")
+        with py7zr.SevenZipFile(archive, "r", password=password) as zf:
+            for name in zf.getnames():
+                _safe_target(output_dir, name)
+            zf.extractall(path=output_dir)
+    elif _is_zip(archive):
+        # AES 加密的 zip 需要 pyzipper；普通 zip 用标准库
+        try:
+            import pyzipper
+            opener = pyzipper.AESZipFile
+        except ImportError:
+            opener = zipfile.ZipFile
+        with opener(archive) as zf:
             for info in zf.infolist():
                 _safe_target(output_dir, info.filename)
-            zf.extractall(output_dir)
+            zf.extractall(output_dir, pwd=password.encode() if password else None)
     elif _is_tar(archive):
         with tarfile.open(archive) as tf:
             for member in tf.getmembers():
@@ -107,20 +153,12 @@ def extract(archive: Path, output_dir: Path) -> Path:
                     raise ValueError(f"不安全的链接，已拒绝解压：{member.name}")
             tf.extractall(output_dir, filter="data")
     else:
-        raise ValueError("只支持 .zip、.tar、.tar.gz、.tgz")
+        raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz")
     return output_dir
 
 
 def list_contents(archive: Path) -> list[str]:
-    if not archive.exists():
-        raise FileNotFoundError(f"找不到压缩包：{archive}")
-    if _is_zip(archive):
-        with zipfile.ZipFile(archive) as zf:
-            return zf.namelist()
-    if _is_tar(archive):
-        with tarfile.open(archive) as tf:
-            return tf.getnames()
-    raise ValueError("只支持 .zip、.tar、.tar.gz、.tgz")
+    return [e.name for e in inspect_archive(archive)]
 
 
 @dataclass
@@ -141,13 +179,25 @@ def inspect_archive(archive: Path) -> list[ArchiveEntry]:
                 ArchiveEntry(i.filename, i.file_size, i.compress_size, i.is_dir())
                 for i in zf.infolist()
             ]
+    if _is_7z(archive):
+        py7zr = _require("py7zr", "py7zr")
+        with py7zr.SevenZipFile(archive, "r") as zf:
+            return [
+                ArchiveEntry(
+                    i.filename,
+                    i.uncompressed or 0,
+                    i.compressed or 0,
+                    bool(i.is_directory),
+                )
+                for i in zf.list()
+            ]
     if _is_tar(archive):
         with tarfile.open(archive) as tf:
             return [
                 ArchiveEntry(m.name, m.size, m.size, m.isdir())
                 for m in tf.getmembers()
             ]
-    raise ValueError("只支持 .zip、.tar、.tar.gz、.tgz")
+    raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz")
 
 
 def safety_report(archive: Path) -> list[str]:
@@ -180,6 +230,10 @@ def test_archive(archive: Path) -> bool:
     if _is_zip(archive):
         with zipfile.ZipFile(archive) as zf:
             return zf.testzip() is None
+    if _is_7z(archive):
+        py7zr = _require("py7zr", "py7zr")
+        with py7zr.SevenZipFile(archive, "r") as zf:
+            return bool(zf.testzip())
     if _is_tar(archive):
         with tarfile.open(archive) as tf:
             for member in tf.getmembers():
@@ -190,7 +244,7 @@ def test_archive(archive: Path) -> bool:
                     while handle.read(1024 * 1024):
                         pass
             return True
-    raise ValueError("只支持 .zip、.tar、.tar.gz、.tgz")
+    raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz")
 
 
 def sha256_file(path: Path) -> str:
@@ -203,19 +257,19 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def smart_extract(archive: Path, output_dir: Path) -> Path:
+def smart_extract(archive: Path, output_dir: Path, password: str | None = None) -> Path:
     """智能解压：包里只有一个顶层条目就直接解；多个就建同名文件夹再解。"""
     entries = [e.name.replace("\\", "/").strip("/") for e in inspect_archive(archive)]
     tops = {name.split("/")[0] for name in entries if name}
     if len(tops) <= 1:
-        return extract(archive, output_dir)
+        return extract(archive, output_dir, password=password)
     stem = archive.name
-    for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"):
+    for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar", ".7z"):
         if stem.lower().endswith(suffix):
             stem = stem[: -len(suffix)]
             break
     target = output_dir / stem
-    return extract(archive, target)
+    return extract(archive, target, password=password)
 
 
 def split_file(path: Path, part_mb: float) -> list[Path]:
@@ -254,6 +308,32 @@ def join_parts(first_part: Path, output: Path) -> Path:
     return output
 
 
+def preview_entry(archive: Path, name: str, limit: int = 2000,
+                  password: str | None = None) -> str:
+    """不解压预览包内文本文件的前 limit 个字符。"""
+    data: bytes | None = None
+    if _is_zip(archive):
+        try:
+            import pyzipper
+            opener = pyzipper.AESZipFile
+        except ImportError:
+            opener = zipfile.ZipFile
+        with opener(archive) as zf:
+            data = zf.read(name, pwd=password.encode() if password else None)
+    elif _is_tar(archive):
+        with tarfile.open(archive) as tf:
+            handle = tf.extractfile(name)
+            if handle is None:
+                raise ValueError(f"包里没有这个文件：{name}")
+            data = handle.read()
+    elif _is_7z(archive):
+        raise ValueError("7z 预览请先解压，或用 info 查看包内列表")
+    else:
+        raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz")
+    text = data.decode("utf-8", errors="replace")
+    return text[:limit]
+
+
 def run_gui() -> int:
     """简单图形界面（需要系统带 tkinter）。"""
     try:
@@ -263,7 +343,13 @@ def run_gui() -> int:
         print("这台机器没有 tkinter，请用命令行模式。", file=sys.stderr)
         return 1
 
-    root = tk.Tk()
+    try:
+        from tkinterdnd2 import DND_FILES, TkinterDnD
+        root = TkinterDnD.Tk()
+        has_dnd = True
+    except ImportError:
+        root = tk.Tk()
+        has_dnd = False
     root.title(f"小狗压缩工具 v{VERSION}")
     root.geometry("460x360")
 
@@ -333,10 +419,35 @@ def run_gui() -> int:
             messagebox.showerror("失败", str(exc))
 
     tk.Label(root, text="小狗压缩工具 🐶", font=("", 16, "bold")).pack(pady=18)
+    hint = "把文件拖进来压缩，把压缩包拖进来智能解压" if has_dnd else "提示：安装 tkinterdnd2 后支持拖拽"
+    tk.Label(root, text=hint).pack(pady=2)
     tk.Button(root, text="压缩文件", width=24, command=do_compress).pack(pady=6)
     tk.Button(root, text="智能解压", width=24, command=do_smart).pack(pady=6)
     tk.Button(root, text="解压文件", width=24, command=do_extract).pack(pady=6)
     tk.Button(root, text="查看包内内容", width=24, command=do_info).pack(pady=6)
+    if has_dnd:
+        def on_drop(event) -> None:  # noqa: ANN001 - tkinter 事件
+            paths = [Path(x) for x in root.tk.splitlist(event.data)]
+            archives = [x for x in paths if x.suffix.lower() in {".zip", ".7z", ".tar", ".tgz"}]
+            try:
+                if archives and len(paths) == 1:
+                    out = filedialog.askdirectory(title="选择解压目录")
+                    if out:
+                        result = smart_extract(archives[0], Path(out))
+                        messagebox.showinfo("完成", f"已智能解压到：{result}")
+                else:
+                    output = filedialog.asksaveasfilename(
+                        title="保存压缩包", defaultextension=".zip",
+                        filetypes=[("ZIP", "*.zip"), ("7Z", "*.7z"), ("TAR.GZ", "*.tar.gz")],
+                    )
+                    if output:
+                        compress(Path(output), paths)
+                        messagebox.showinfo("完成", f"已压缩到：{output}")
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("失败", str(exc))
+
+        root.drop_target_register(DND_FILES)
+        root.dnd_bind("<<Drop>>", on_drop)
     root.mainloop()
     return 0
 
@@ -349,14 +460,17 @@ def main(argv: list[str] | None = None) -> int:
     p_compress.add_argument("output", type=Path, help="输出压缩包，如 out.zip / out.tar.gz")
     p_compress.add_argument("inputs", nargs="+", type=Path, help="要压缩的文件或文件夹")
     p_compress.add_argument("--level", type=int, default=9, help="压缩等级 0-9，默认 9")
+    p_compress.add_argument("--password", help="AES 加密密码（zip/7z，需要 pyzipper/py7zr）")
 
     p_extract = sub.add_parser("extract", help="解压")
     p_extract.add_argument("archive", type=Path)
     p_extract.add_argument("output_dir", type=Path)
+    p_extract.add_argument("--password", help="解压密码")
 
     p_smart = sub.add_parser("smart", help="智能解压（多个顶层文件自动建文件夹）")
     p_smart.add_argument("archive", type=Path)
     p_smart.add_argument("output_dir", type=Path)
+    p_smart.add_argument("--password", help="解压密码")
 
     p_list = sub.add_parser("list", help="查看压缩包内容")
     p_list.add_argument("archive", type=Path)
@@ -378,19 +492,24 @@ def main(argv: list[str] | None = None) -> int:
     p_join.add_argument("first_part", type=Path)
     p_join.add_argument("output", type=Path)
 
+    p_preview = sub.add_parser("preview", help="预览包内文本文件")
+    p_preview.add_argument("archive", type=Path)
+    p_preview.add_argument("name", help="包内文件名")
+    p_preview.add_argument("--password", help="解压密码")
+
     sub.add_parser("gui", help="打开图形界面")
     sub.add_parser("version", help="显示版本")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "compress":
-            result = compress(args.output, args.inputs, level=args.level)
+            result = compress(args.output, args.inputs, level=args.level, password=args.password)
             print(f"压缩完成：{result}（{result.stat().st_size} 字节）")
         elif args.command == "extract":
-            result = extract(args.archive, args.output_dir)
+            result = extract(args.archive, args.output_dir, password=args.password)
             print(f"解压完成：{result}")
         elif args.command == "smart":
-            result = smart_extract(args.archive, args.output_dir)
+            result = smart_extract(args.archive, args.output_dir, password=args.password)
             print(f"智能解压完成：{result}")
         elif args.command == "list":
             for name in list_contents(args.archive):
@@ -418,6 +537,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "join":
             result = join_parts(args.first_part, args.output)
             print(f"合并完成：{result}（{result.stat().st_size} 字节）")
+        elif args.command == "preview":
+            print(preview_entry(args.archive, args.name, password=args.password))
         elif args.command == "version":
             print(f"小狗压缩工具 v{VERSION}")
         elif args.command == "gui":
