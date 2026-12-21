@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.spec
+.DS_Store
+*.zip
+*.7z
+*.tar.gz
+!tests/*.zip
