@@ -17,9 +17,12 @@ def main() -> int:
         "--onefile", "--name", "zip-tool",
         "--collect-all", "py7zr",
         "--collect-all", "pyzipper",
+        "--collect-all", "zipcore",
         "zip_tool.py",
     ]
-    print("运行：", " ".join(cmd))
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print("Running:", " ".join(cmd))
     return subprocess.call(cmd)
 
 
