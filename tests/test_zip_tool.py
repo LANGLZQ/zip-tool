@@ -78,3 +78,33 @@ class ZipToolTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V3Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        (self.base / "hello.txt").write_text("你好 v3", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_preview(self):
+        from zip_tool import preview_entry
+        archive = compress(self.base / "out.zip", [self.base / "hello.txt"])
+        self.assertIn("你好 v3", preview_entry(archive, "hello.txt"))
+
+    def test_7z_and_aes_password(self):
+        try:
+            import py7zr  # noqa: F401
+            import pyzipper  # noqa: F401
+        except ImportError:
+            self.skipTest("未安装 py7zr/pyzipper")
+        seven = compress(self.base / "out.7z", [self.base / "hello.txt"], password="secret123")
+        self.assertIn("hello.txt", list_contents(seven))
+        out = extract(seven, self.base / "seven-out", password="secret123")
+        self.assertEqual((out / "hello.txt").read_text(encoding="utf-8"), "你好 v3")
+
+        aes = compress(self.base / "aes.zip", [self.base / "hello.txt"], password="secret123")
+        out2 = extract(aes, self.base / "aes-out", password="secret123")
+        self.assertEqual((out2 / "hello.txt").read_text(encoding="utf-8"), "你好 v3")
