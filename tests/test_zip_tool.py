@@ -142,3 +142,93 @@ class V4Test(unittest.TestCase):
         self.assertTrue(reg.exists())
         desktop = write_context_menu(self.base, platform="linux")
         self.assertTrue(desktop.exists())
+
+
+class V5Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        for i in range(6):
+            (self.base / f"f{i}.txt").write_text(f"内容{i} " * 2000, encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_parallel_zip_roundtrip_and_cancel(self):
+        import threading
+        inputs = sorted(self.base.glob("f*.txt"))
+        archive = compress(self.base / "par.zip", inputs, workers=4)
+        self.assertTrue(test_archive(archive))
+        out = extract(archive, self.base / "par-out")
+        self.assertEqual((out / "f3.txt").read_text(encoding="utf-8"), "内容3 " * 2000)
+        cancelled = threading.Event(); cancelled.set()
+        with self.assertRaises(InterruptedError):
+            compress(self.base / "no.zip", inputs, workers=4, cancel_event=cancelled)
+        self.assertFalse((self.base / "no.zip").exists())
+
+    def test_single_file_formats(self):
+        src = self.base / "f0.txt"
+        for suffix in (".gz", ".bz2", ".xz"):
+            archive = compress(self.base / f"f0.txt{suffix}", [src])
+            self.assertEqual(list_contents(archive), ["f0.txt"])
+            self.assertTrue(test_archive(archive))
+            out = extract(archive, self.base / f"out{suffix}")
+            self.assertEqual((out / "f0.txt").read_bytes(), src.read_bytes())
+        with self.assertRaises(ValueError):
+            compress(self.base / "multi.gz", [src, self.base / "f1.txt"])
+
+    def test_zstd_optional(self):
+        try:
+            import zstandard  # noqa: F401
+        except ImportError:
+            with self.assertRaises(ValueError):
+                compress(self.base / "f0.txt.zst", [self.base / "f0.txt"])
+            return
+        archive = compress(self.base / "f0.txt.zst", [self.base / "f0.txt"])
+        out = extract(archive, self.base / "zst-out")
+        self.assertEqual((out / "f0.txt").read_bytes(), (self.base / "f0.txt").read_bytes())
+
+    def test_convert(self):
+        from zip_tool import convert_archive
+        archive = compress(self.base / "a.zip", [self.base / "f0.txt", self.base / "f1.txt"])
+        converted = convert_archive(archive, self.base / "a.tar.gz")
+        self.assertEqual(sorted(list_contents(converted)), ["f0.txt", "f1.txt"])
+        back = convert_archive(converted, self.base / "back.zip")
+        self.assertTrue(test_archive(back))
+        single = convert_archive(
+            compress(self.base / "one.zip", [self.base / "f0.txt"]),
+            self.base / "f0.txt.xz")
+        self.assertEqual(list_contents(single), ["f0.txt"])
+
+    def test_zip_add_remove(self):
+        from zip_tool import zip_add, zip_remove
+        archive = compress(self.base / "edit.zip", [self.base / "f0.txt"])
+        zip_add(archive, [self.base / "f1.txt"])
+        self.assertEqual(sorted(list_contents(archive)), ["f0.txt", "f1.txt"])
+        (self.base / "f0.txt").write_text("新内容", encoding="utf-8")
+        zip_add(archive, [self.base / "f0.txt"])  # 同名覆盖
+        out = extract(archive, self.base / "edit-out")
+        self.assertEqual((out / "f0.txt").read_text(encoding="utf-8"), "新内容")
+        zip_remove(archive, ["f1.txt"])
+        self.assertEqual(list_contents(archive), ["f0.txt"])
+        with self.assertRaises(ValueError):
+            zip_remove(archive, ["不存在.txt"])
+
+    def test_gbk_name_repair(self):
+        from zip_tool import preview_entry
+        name = "中文文件.txt"
+        raw = name.encode("gbk")
+        placeholder = "X" * len(raw)
+        archive = self.base / "gbk.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr(placeholder, "乱码修复成功")
+        archive.write_bytes(archive.read_bytes().replace(placeholder.encode(), raw))
+        self.assertEqual(list_contents(archive), [name])
+        self.assertIn("乱码修复成功", preview_entry(archive, name))
+        out = extract(archive, self.base / "gbk-out")
+        self.assertEqual((out / name).read_text(encoding="utf-8"), "乱码修复成功")
+
+    def test_gui_themes_exist(self):
+        from zipcore.gui import THEMES
+        self.assertIn("dark", THEMES)
+        self.assertNotEqual(THEMES["dark"]["bg"], THEMES["light"]["bg"])
