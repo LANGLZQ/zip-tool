@@ -31,3 +31,16 @@ python3 zip_tool.py gui
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## v2 新功能
+
+```bash
+python3 zip_tool.py smart 压缩包.zip 输出目录   # 智能解压
+python3 zip_tool.py info 压缩包.zip            # 大小/压缩率/安全报告
+python3 zip_tool.py test 压缩包.zip            # 完整性测试
+python3 zip_tool.py hash 文件                  # SHA-256
+python3 zip_tool.py split 大文件.zip 10         # 按 10MB 分卷
+python3 zip_tool.py join 大文件.zip.001 输出.zip
+python3 zip_tool.py compress 输出.zip 文件 --level 6
+python3 zip_tool.py version
+```

@@ -6,19 +6,32 @@
 
 用法：
     python3 zip_tool.py compress 输出.zip 文件1 文件夹1
-    python3 zip_tool.py compress 输出.tar.gz 文件1 文件夹1
     python3 zip_tool.py extract 压缩包.zip 输出目录
+    python3 zip_tool.py smart 压缩包.zip 输出目录   # 智能解压
     python3 zip_tool.py list 压缩包.zip
+    python3 zip_tool.py info 压缩包.zip            # 大小/压缩率/安全报告
+    python3 zip_tool.py test 压缩包.zip            # 完整性测试
+    python3 zip_tool.py hash 文件                  # SHA-256
+    python3 zip_tool.py split 大文件.zip 10         # 按 10MB 分卷
+    python3 zip_tool.py join 大文件.zip.001 输出.zip
     python3 zip_tool.py gui
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 import tarfile
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
+
+VERSION = "2.0.0"
+# 解压安全上限：防压缩炸弹把磁盘写满
+MAX_EXTRACT_BYTES = 20 * 1024**3
+MAX_EXTRACT_FILES = 100_000
+MAX_RATIO = 1000  # 解压后/压缩前 超过这个倍数视为可疑
 
 
 def _is_zip(path: Path) -> bool:
@@ -30,7 +43,7 @@ def _is_tar(path: Path) -> bool:
     return name.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"))
 
 
-def compress(output: Path, inputs: list[Path]) -> Path:
+def compress(output: Path, inputs: list[Path], level: int = 9) -> Path:
     """把文件/文件夹压缩到 output，自动按后缀选格式。"""
     if not inputs:
         raise ValueError("至少要给一个要压缩的文件或文件夹")
@@ -40,7 +53,8 @@ def compress(output: Path, inputs: list[Path]) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
 
     if _is_zip(output):
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        level = max(0, min(9, level))
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level) as zf:
             for item in inputs:
                 if item.is_dir():
                     for file in sorted(item.rglob("*")):
@@ -75,6 +89,9 @@ def extract(archive: Path, output_dir: Path) -> Path:
     """解压到 output_dir，带路径穿越防护。"""
     if not archive.exists():
         raise FileNotFoundError(f"找不到压缩包：{archive}")
+    problems = [p for p in safety_report(archive) if "重复" not in p]
+    if problems:
+        raise ValueError("安全检查未通过：" + "；".join(problems))
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if _is_zip(archive):
@@ -106,6 +123,137 @@ def list_contents(archive: Path) -> list[str]:
     raise ValueError("只支持 .zip、.tar、.tar.gz、.tgz")
 
 
+@dataclass
+class ArchiveEntry:
+    name: str
+    size: int          # 解压后大小
+    compressed: int    # 压缩后大小（tar 无单文件压缩大小时等于 size）
+    is_dir: bool = False
+
+
+def inspect_archive(archive: Path) -> list[ArchiveEntry]:
+    """不解压，先看包里有什么、多大。"""
+    if not archive.exists():
+        raise FileNotFoundError(f"找不到压缩包：{archive}")
+    if _is_zip(archive):
+        with zipfile.ZipFile(archive) as zf:
+            return [
+                ArchiveEntry(i.filename, i.file_size, i.compress_size, i.is_dir())
+                for i in zf.infolist()
+            ]
+    if _is_tar(archive):
+        with tarfile.open(archive) as tf:
+            return [
+                ArchiveEntry(m.name, m.size, m.size, m.isdir())
+                for m in tf.getmembers()
+            ]
+    raise ValueError("只支持 .zip、.tar、.tar.gz、.tgz")
+
+
+def safety_report(archive: Path) -> list[str]:
+    """解压前安全检查，返回问题列表；空列表表示没发现问题。"""
+    problems: list[str] = []
+    entries = inspect_archive(archive)
+    total = sum(e.size for e in entries)
+    packed = max(1, archive.stat().st_size)
+    if len(entries) > MAX_EXTRACT_FILES:
+        problems.append(f"文件数量过多：{len(entries)} 个")
+    if total > MAX_EXTRACT_BYTES:
+        problems.append(f"解压后总大小过大：{total} 字节")
+    if total / packed > MAX_RATIO and total > 100 * 1024**2:
+        problems.append(f"压缩比异常（约 {total // packed} 倍），疑似压缩炸弹")
+    seen: set[str] = set()
+    for e in entries:
+        name = e.name.replace("\\", "/")
+        if name.startswith("/") or ".." in Path(name).parts:
+            problems.append(f"危险路径：{e.name}")
+        if name.lower() in seen:
+            problems.append(f"重复文件名：{e.name}")
+        seen.add(name.lower())
+    return problems
+
+
+def test_archive(archive: Path) -> bool:
+    """完整性测试：能完整读出每个文件才算通过。"""
+    if not archive.exists():
+        raise FileNotFoundError(f"找不到压缩包：{archive}")
+    if _is_zip(archive):
+        with zipfile.ZipFile(archive) as zf:
+            return zf.testzip() is None
+    if _is_tar(archive):
+        with tarfile.open(archive) as tf:
+            for member in tf.getmembers():
+                if member.isfile():
+                    handle = tf.extractfile(member)
+                    if handle is None:
+                        return False
+                    while handle.read(1024 * 1024):
+                        pass
+            return True
+    raise ValueError("只支持 .zip、.tar、.tar.gz、.tgz")
+
+
+def sha256_file(path: Path) -> str:
+    if not path.exists():
+        raise FileNotFoundError(f"找不到文件：{path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def smart_extract(archive: Path, output_dir: Path) -> Path:
+    """智能解压：包里只有一个顶层条目就直接解；多个就建同名文件夹再解。"""
+    entries = [e.name.replace("\\", "/").strip("/") for e in inspect_archive(archive)]
+    tops = {name.split("/")[0] for name in entries if name}
+    if len(tops) <= 1:
+        return extract(archive, output_dir)
+    stem = archive.name
+    for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    target = output_dir / stem
+    return extract(archive, target)
+
+
+def split_file(path: Path, part_mb: float) -> list[Path]:
+    """把大文件切成 .001/.002 分卷，方便传输。"""
+    if not path.exists():
+        raise FileNotFoundError(f"找不到文件：{path}")
+    part_size = int(part_mb * 1024 * 1024)
+    if part_size <= 0:
+        raise ValueError("分卷大小必须大于 0")
+    parts: list[Path] = []
+    with path.open("rb") as fh:
+        index = 1
+        while True:
+            chunk = fh.read(part_size)
+            if not chunk:
+                break
+            part = path.with_name(f"{path.name}.{index:03d}")
+            part.write_bytes(chunk)
+            parts.append(part)
+            index += 1
+    return parts
+
+
+def join_parts(first_part: Path, output: Path) -> Path:
+    """把 .001/.002 分卷合并回完整文件。"""
+    if not first_part.exists():
+        raise FileNotFoundError(f"找不到分卷：{first_part}")
+    stem = first_part.name.rsplit(".", 1)[0]
+    parts = sorted(first_part.parent.glob(f"{stem}.[0-9][0-9][0-9]"))
+    if not parts:
+        raise ValueError("没找到分卷文件")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("wb") as out:
+        for part in parts:
+            out.write(part.read_bytes())
+    return output
+
+
 def run_gui() -> int:
     """简单图形界面（需要系统带 tkinter）。"""
     try:
@@ -116,8 +264,8 @@ def run_gui() -> int:
         return 1
 
     root = tk.Tk()
-    root.title("小狗压缩工具")
-    root.geometry("420x220")
+    root.title(f"小狗压缩工具 v{VERSION}")
+    root.geometry("460x360")
 
     def do_compress() -> None:
         files = filedialog.askopenfilenames(title="选择要压缩的文件")
@@ -151,9 +299,44 @@ def run_gui() -> int:
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("失败", str(exc))
 
+    def do_smart() -> None:
+        archive = filedialog.askopenfilename(
+            title="选择压缩包",
+            filetypes=[("压缩包", "*.zip *.tar *.tar.gz *.tgz"), ("所有文件", "*.*")],
+        )
+        if not archive:
+            return
+        output_dir = filedialog.askdirectory(title="选择解压目录")
+        if not output_dir:
+            return
+        try:
+            result = smart_extract(Path(archive), Path(output_dir))
+            messagebox.showinfo("完成", f"已智能解压到：{result}")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("失败", str(exc))
+
+    def do_info() -> None:
+        archive = filedialog.askopenfilename(
+            title="选择压缩包",
+            filetypes=[("压缩包", "*.zip *.tar *.tar.gz *.tgz"), ("所有文件", "*.*")],
+        )
+        if not archive:
+            return
+        try:
+            entries = inspect_archive(Path(archive))
+            problems = safety_report(Path(archive))
+            lines = [f"{e.name}  ({e.size} 字节)" for e in entries[:50]]
+            if problems:
+                lines.append("\n⚠️ " + "；".join(problems))
+            messagebox.showinfo("包内内容", "\n".join(lines) or "空压缩包")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("失败", str(exc))
+
     tk.Label(root, text="小狗压缩工具 🐶", font=("", 16, "bold")).pack(pady=18)
     tk.Button(root, text="压缩文件", width=24, command=do_compress).pack(pady=6)
+    tk.Button(root, text="智能解压", width=24, command=do_smart).pack(pady=6)
     tk.Button(root, text="解压文件", width=24, command=do_extract).pack(pady=6)
+    tk.Button(root, text="查看包内内容", width=24, command=do_info).pack(pady=6)
     root.mainloop()
     return 0
 
@@ -165,27 +348,78 @@ def main(argv: list[str] | None = None) -> int:
     p_compress = sub.add_parser("compress", help="压缩文件或文件夹")
     p_compress.add_argument("output", type=Path, help="输出压缩包，如 out.zip / out.tar.gz")
     p_compress.add_argument("inputs", nargs="+", type=Path, help="要压缩的文件或文件夹")
+    p_compress.add_argument("--level", type=int, default=9, help="压缩等级 0-9，默认 9")
 
     p_extract = sub.add_parser("extract", help="解压")
     p_extract.add_argument("archive", type=Path)
     p_extract.add_argument("output_dir", type=Path)
 
+    p_smart = sub.add_parser("smart", help="智能解压（多个顶层文件自动建文件夹）")
+    p_smart.add_argument("archive", type=Path)
+    p_smart.add_argument("output_dir", type=Path)
+
     p_list = sub.add_parser("list", help="查看压缩包内容")
     p_list.add_argument("archive", type=Path)
 
+    p_info = sub.add_parser("info", help="包内大小、压缩率和安全报告")
+    p_info.add_argument("archive", type=Path)
+
+    p_test = sub.add_parser("test", help="完整性测试")
+    p_test.add_argument("archive", type=Path)
+
+    p_hash = sub.add_parser("hash", help="计算 SHA-256")
+    p_hash.add_argument("file", type=Path)
+
+    p_split = sub.add_parser("split", help="分卷切割")
+    p_split.add_argument("file", type=Path)
+    p_split.add_argument("part_mb", type=float, help="每卷大小（MB）")
+
+    p_join = sub.add_parser("join", help="合并分卷")
+    p_join.add_argument("first_part", type=Path)
+    p_join.add_argument("output", type=Path)
+
     sub.add_parser("gui", help="打开图形界面")
+    sub.add_parser("version", help="显示版本")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "compress":
-            result = compress(args.output, args.inputs)
+            result = compress(args.output, args.inputs, level=args.level)
             print(f"压缩完成：{result}（{result.stat().st_size} 字节）")
         elif args.command == "extract":
             result = extract(args.archive, args.output_dir)
             print(f"解压完成：{result}")
+        elif args.command == "smart":
+            result = smart_extract(args.archive, args.output_dir)
+            print(f"智能解压完成：{result}")
         elif args.command == "list":
             for name in list_contents(args.archive):
                 print(name)
+        elif args.command == "info":
+            entries = inspect_archive(args.archive)
+            total = sum(e.size for e in entries)
+            packed = args.archive.stat().st_size
+            print(f"文件数：{len(entries)}，解压后：{total} 字节，压缩包：{packed} 字节")
+            for e in entries:
+                print(f"  {e.name}  {e.size} -> {e.compressed} 字节")
+            problems = safety_report(args.archive)
+            print("安全检查：" + ("；".join(problems) if problems else "没发现问题 ✅"))
+        elif args.command == "test":
+            ok = test_archive(args.archive)
+            print("完整性测试：" + ("通过 ✅" if ok else "失败 ❌"))
+            return 0 if ok else 1
+        elif args.command == "hash":
+            print(sha256_file(args.file))
+        elif args.command == "split":
+            parts = split_file(args.file, args.part_mb)
+            print(f"分卷完成：{len(parts)} 卷")
+            for part in parts:
+                print(f"  {part}")
+        elif args.command == "join":
+            result = join_parts(args.first_part, args.output)
+            print(f"合并完成：{result}（{result.stat().st_size} 字节）")
+        elif args.command == "version":
+            print(f"小狗压缩工具 v{VERSION}")
         elif args.command == "gui":
             return run_gui()
     except (FileNotFoundError, ValueError) as exc:
