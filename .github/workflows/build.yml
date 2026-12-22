@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: 安装依赖
-        run: pip install pyinstaller py7zr pyzipper tkinterdnd2 rarfile pycdlib zstandard brotli
+        run: pip install pyinstaller py7zr pyzipper tkinterdnd2 rarfile pycdlib zstandard brotli Pillow
       - name: 跑测试
         run: python -m unittest discover -s tests -v
       - name: 打包
