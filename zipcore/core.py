@@ -17,6 +17,8 @@
     python3 zip_tool.py gui
     python3 zip_tool.py repair 损坏.zip 抢救.zip   # 中央目录损坏时抢救条目
     python3 zip_tool.py batch-extract 输出目录 包1.zip 包2.tar.gz
+    python3 zip_tool.py images 包.zip            # 不解压列出包内图片及尺寸
+    python3 zip_tool.py image-convert 输出目录 图1.png --format webp --quality 85
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 # 解压安全上限：防压缩炸弹把磁盘写满
 MAX_EXTRACT_BYTES = 20 * 1024**3
 MAX_EXTRACT_FILES = 100_000
@@ -59,12 +61,12 @@ class MissingDependencyError(ValueError):
     """缺可选依赖：和"包损坏"区分开，提示用户装包而不是误报损坏。"""
 
 
-def _require(module: str, package: str):
+def _require(module: str, package: str, note: str = ""):
     try:
         return __import__(module)
     except ImportError as exc:
         raise MissingDependencyError(
-            f"这个功能需要安装 {package}：pip install {package}"
+            f"这个功能需要安装 {package}{note}：pip install {package}"
         ) from exc
 
 
@@ -400,7 +402,7 @@ def extract(archive: Path, output_dir: Path, password: str | None = None,
                 dst.write(chunk)
         _report(progress, 1, 1, target.name)
     elif _is_rar(archive):
-        rarfile = _require("rarfile", "rarfile（还需要系统装 unrar）")
+        rarfile = _require("rarfile", "rarfile", note="（还需要系统装 unrar）")
         with rarfile.RarFile(archive) as rf:
             names = rf.namelist()
             for index, name in enumerate(names, 1):
@@ -516,7 +518,7 @@ def inspect_archive(archive: Path) -> list[ArchiveEntry]:
                 for i in zf.list()
             ]
     if _is_rar(archive):
-        rarfile = _require("rarfile", "rarfile（还需要系统装 unrar）")
+        rarfile = _require("rarfile", "rarfile", note="（还需要系统装 unrar）")
         with rarfile.RarFile(archive) as rf:
             return [
                 ArchiveEntry(
@@ -554,10 +556,16 @@ def inspect_archive(archive: Path) -> list[ArchiveEntry]:
     raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.br、.rar、.iso")
 
 
-def safety_report(archive: Path) -> list[str]:
-    """解压前安全检查，返回问题列表；空列表表示没发现问题。"""
+def safety_report(archive: Path,
+                  entries: list[ArchiveEntry] | None = None) -> list[str]:
+    """解压前安全检查，返回问题列表；空列表表示没发现问题。
+
+    entries 可传入已 inspect_archive 的结果，避免重复扫描包
+    （单文件格式 inspect 要整包解压一遍，重复扫很浪费）。
+    """
     problems: list[str] = []
-    entries = inspect_archive(archive)
+    if entries is None:
+        entries = inspect_archive(archive)
     total = sum(e.size for e in entries)
     packed = max(1, archive.stat().st_size)
     if len(entries) > MAX_EXTRACT_FILES:
@@ -660,11 +668,19 @@ def split_file(path: Path, part_mb: float) -> list[Path]:
     with path.open("rb") as fh:
         index = 1
         while True:
-            chunk = fh.read(part_size)
-            if not chunk:
-                break
+            # 流式写分卷：分卷设得再大也不整卷读进内存
             part = path.with_name(f"{path.name}.{index:03d}")
-            part.write_bytes(chunk)
+            written = 0
+            with part.open("wb") as out:
+                while written < part_size:
+                    chunk = fh.read(min(1024 * 1024, part_size - written))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    written += len(chunk)
+            if written == 0:
+                part.unlink(missing_ok=True)
+                break
             parts.append(part)
             index += 1
     return parts
@@ -680,70 +696,550 @@ def join_parts(first_part: Path, output: Path) -> Path:
         raise ValueError("没找到分卷文件")
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("wb") as out:
-        for part in parts:
-            out.write(part.read_bytes())
+        for part in parts:  # 流式合并，大分卷不整卷读进内存
+            with part.open("rb") as fh:
+                shutil.copyfileobj(fh, out, 1024 * 1024)
     return output
 
 
-def preview_entry(archive: Path, name: str, limit: int = 2000,
-                  password: str | None = None) -> str:
-    """不解压预览包内文本文件的前 limit 个字符。"""
-    data: bytes | None = None
+# ---------------------------------------------------------------- 图片
+# 学 HoneyView/Bandizip：不解压先看包内图片；学 HoneyView/ImageGlass：
+# 批量转换格式 + 缩放压缩。尺寸识别只用标准库解析文件头（无 Pillow 也能
+# 列包内图片），真正的转换/压缩才需要可选依赖 Pillow，缺失时明确提示。
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+                    ".tif", ".tiff", ".ico", ".avif"}
+# 输出格式：用户写法 -> (Pillow 格式名, 文件后缀)
+IMAGE_OUTPUT_FORMATS = {
+    "jpg": ("JPEG", ".jpg"), "jpeg": ("JPEG", ".jpg"),
+    "png": ("PNG", ".png"), "webp": ("WEBP", ".webp"),
+    "bmp": ("BMP", ".bmp"), "gif": ("GIF", ".gif"),
+    "tiff": ("TIFF", ".tiff"), "tif": ("TIFF", ".tiff"),
+}
+_IMAGE_HEAD_BYTES = 1024 * 1024  # 读图片头识别尺寸的上限，不整图读入
+
+
+def image_dimensions(data: bytes) -> tuple[str, int, int] | None:
+    """只解析文件头识别图片格式与尺寸（PNG/GIF/JPEG/BMP/WebP/TIFF）。
+
+    不是图片或头不完整返回 None。纯标准库，无 Pillow 也能用。
+    """
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        width, height = struct.unpack(">II", data[16:24])
+        return "PNG", width, height
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        width, height = struct.unpack("<HH", data[6:10])
+        return "GIF", width, height
+    if data[:2] == b"\xff\xd8":  # JPEG：逐个跳过标记段找 SOF
+        index = 2
+        while index + 4 <= len(data):
+            if data[index] != 0xFF:
+                break
+            marker = data[index + 1]
+            while marker == 0xFF and index + 2 < len(data):  # 填充字节
+                index += 1
+                marker = data[index + 1]
+            if marker in (0x01,) or 0xD0 <= marker <= 0xD9:
+                index += 2  # 无长度字段的标记（TEM/RSTn/SOI/EOI）
+                continue
+            length = struct.unpack(">H", data[index + 2:index + 4])[0]
+            if length < 2:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3) and index + 9 <= len(data):
+                height, width = struct.unpack(">HH", data[index + 5:index + 9])
+                return "JPEG", width, height
+            index += 2 + length
+        return None
+    if data[:2] == b"BM" and len(data) >= 26:  # BMP
+        dib_size = struct.unpack("<I", data[14:18])[0]
+        if dib_size >= 40:
+            width, height = struct.unpack("<ii", data[18:26])
+            return "BMP", width, abs(height)
+        if dib_size == 12:
+            width, height = struct.unpack("<HH", data[18:22])
+            return "BMP", width, height
+        return None
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        chunk = data[12:16]
+        if chunk == b"VP8X":  # 扩展格式：画布宽高-1 各 24 位小端
+            width = 1 + int.from_bytes(data[24:27], "little")
+            height = 1 + int.from_bytes(data[27:30], "little")
+            return "WebP", width, height
+        if chunk == b"VP8L" and data[20] == 0x2F:  # 无损：14 位宽高打包
+            bits = int.from_bytes(data[21:25], "little")
+            return "WebP", 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
+        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":  # 有损
+            width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return "WebP", width, height
+        return None
+    if data[:4] in (b"II*\x00", b"MM\x00*") and len(data) >= 8:  # TIFF
+        endian = "<" if data[:2] == b"II" else ">"
+        ifd = struct.unpack(endian + "I", data[4:8])[0]
+        if ifd + 2 > len(data):
+            return None
+        count = struct.unpack(endian + "H", data[ifd:ifd + 2])[0]
+        width = height = 0
+        for i in range(count):
+            entry = ifd + 2 + i * 12
+            if entry + 12 > len(data):
+                break
+            tag, kind = struct.unpack(endian + "HH", data[entry:entry + 4])
+            if tag not in (256, 257):  # ImageWidth / ImageLength
+                continue
+            if kind == 3:  # SHORT
+                value = struct.unpack(endian + "H", data[entry + 8:entry + 10])[0]
+            elif kind == 4:  # LONG
+                value = struct.unpack(endian + "I", data[entry + 8:entry + 12])[0]
+            else:
+                continue
+            if tag == 256:
+                width = value
+            else:
+                height = value
+        if width and height:
+            return "TIFF", width, height
+    return None
+
+
+def image_info(data: bytes) -> str | None:
+    """识别图片并返回尺寸说明，不是图片返回 None。"""
+    found = image_dimensions(data)
+    if found:
+        fmt, width, height = found
+        return f"{fmt} 图片，{width}x{height}"
+    if data[:2] == b"\xff\xd8":
+        return "JPEG 图片"
+    return None
+
+
+def _zip_opener():
+    try:
+        import pyzipper
+        return pyzipper.AESZipFile
+    except ImportError:
+        return zipfile.ZipFile
+
+
+def read_archive_entry(archive: Path, name: str, password: str | None = None,
+                       limit: int | None = None) -> bytes:
+    """不解压整包，读出包内单个条目的内容（limit 限制最多读多少字节）。
+
+    支持 zip/tar/单文件/7z/rar/iso。条目不存在抛 ValueError；
+    加密条目密码不对时把底层异常原样抛出，由调用方提示。
+    """
+    if not archive.exists():
+        raise FileNotFoundError(f"找不到压缩包：{archive}")
+    cap = limit if limit is not None else MAX_EXTRACT_BYTES
     if _single_format(archive):
         with _open_single_read(archive) as fh:
-            data = fh.read(max(limit * 4, 65536))
-    elif _is_zip(archive):
-        try:
-            import pyzipper
-            opener = pyzipper.AESZipFile
-        except ImportError:
-            opener = zipfile.ZipFile
-        with opener(archive) as zf:
+            return fh.read(cap)
+    if _is_zip(archive):
+        with _zip_opener()(archive) as zf:
             match = next(
                 (i for i in zf.infolist()
                  if decode_zip_name(i) == name or i.filename == name), None)
             if match is None:
                 raise ValueError(f"包里没有这个文件：{name}")
-            data = zf.read(match, pwd=password.encode() if password else None)
-    elif _is_tar(archive):
+            with zf.open(match, pwd=password.encode() if password else None) as fh:
+                return fh.read(cap)
+    if _is_tar(archive):
         with tarfile.open(archive) as tf:
-            handle = tf.extractfile(name)
+            member = next(
+                (m for m in tf.getmembers()
+                 if m.name in (name, "./" + name) and m.isfile()), None)
+            handle = tf.extractfile(member) if member else None
             if handle is None:
                 raise ValueError(f"包里没有这个文件：{name}")
-            data = handle.read()
-    elif _is_7z(archive):
-        raise ValueError("7z 预览请先解压，或用 info 查看包内列表")
-    else:
-        raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.br")
+            return handle.read(cap)
+    if _is_7z(archive):
+        py7zr = _require("py7zr", "py7zr")
+        _safe_target(Path(tempfile.gettempdir()), name)  # 先验路径安全
+        with tempfile.TemporaryDirectory(prefix="zip-tool-entry-") as tmp:
+            with py7zr.SevenZipFile(archive, "r", password=password) as zf:
+                if name not in zf.getnames():
+                    raise ValueError(f"包里没有这个文件：{name}")
+                zf.extract(path=tmp, targets=[name])
+            target = _safe_target(Path(tmp), name)
+            with target.open("rb") as fh:
+                return fh.read(cap)
+    if _is_rar(archive):
+        rarfile = _require("rarfile", "rarfile", note="（还需要系统装 unrar）")
+        with rarfile.RarFile(archive) as rf:
+            if name not in rf.namelist():
+                raise ValueError(f"包里没有这个文件：{name}")
+            return rf.read(name, pwd=password)[:cap]
+    if _is_iso(archive):
+        pycdlib = _require("pycdlib", "pycdlib")
+        _safe_target(Path(tempfile.gettempdir()), name)
+        iso = pycdlib.PyCdlib()
+        iso.open(str(archive))
+        try:
+            with tempfile.TemporaryDirectory(prefix="zip-tool-entry-") as tmp:
+                target = Path(tmp) / "entry.bin"
+                try:
+                    iso.get_file_from_iso(str(target),
+                                          iso_path="/" + name.upper())
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(f"包里没有这个文件：{name}") from exc
+                with target.open("rb") as fh:
+                    return fh.read(cap)
+        finally:
+            iso.close()
+    raise ValueError("只支持 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst、.br、.rar、.iso")
+
+
+def preview_entry(archive: Path, name: str, limit: int = 2000,
+                  password: str | None = None) -> str:
+    """不解压预览包内文件：图片报尺寸，文本看前 limit 个字符。
+
+    只读文件头（上限约 max(limit*4, 64KB)），包内有再大的文件
+    也不会整文件读进内存。
+    """
+    data = read_archive_entry(archive, name, password=password,
+                              limit=max(limit * 4, 65536))
     info = image_info(data)
     if info:
-        return info + f"，{len(data)} 字节"
-    text = data.decode("utf-8", errors="replace")
-    return text[:limit]
+        return info
+    return data.decode("utf-8", errors="replace")[:limit]
 
 
-def image_info(data: bytes) -> str | None:
-    """识别 PNG/GIF/JPEG 并返回尺寸说明，不是图片返回 None。"""
-    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
-        width, height = struct.unpack(">II", data[16:24])
-        return f"PNG 图片，{width}x{height}"
-    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
-        width, height = struct.unpack("<HH", data[6:10])
-        return f"GIF 图片，{width}x{height}"
-    if data[:2] == b"\xff\xd8":
-        index = 2
-        while index + 9 < len(data):
-            if data[index] != 0xFF:
-                break
-            marker = data[index + 1]
-            length = struct.unpack(">H", data[index + 2:index + 4])[0]
-            if marker in (0xC0, 0xC1, 0xC2):
-                height, width = struct.unpack(
-                    ">HH", data[index + 5:index + 9])
-                return f"JPEG 图片，{width}x{height}"
-            index += 2 + length
-        return "JPEG 图片"
-    return None
+@dataclass
+class ArchiveImage:
+    """包内一张图片：名字、大小，以及能识别时的格式与尺寸。"""
+
+    name: str
+    size: int
+    compressed: int
+    format: str | None = None
+    width: int | None = None
+    height: int | None = None
+
+    def describe(self) -> str:
+        dims = f"{self.width}x{self.height}" if self.width else "尺寸未知"
+        fmt = f"{self.format} " if self.format else ""
+        return f"{self.name}  {fmt}{dims}  {self.size} 字节"
+
+
+def _image_heads(archive: Path, names: list[str],
+                 password: str | None) -> dict[str, bytes]:
+    """批量读图片头；tar 顺序读一遍，避免每张图从头解压。"""
+    heads: dict[str, bytes] = {}
+    if _is_tar(archive):
+        wanted = set(names)
+        with tarfile.open(archive) as tf:
+            for member in tf.getmembers():
+                clean = member.name[2:] if member.name.startswith("./") else member.name
+                if clean in wanted and member.isfile():
+                    handle = tf.extractfile(member)
+                    if handle is not None:
+                        heads[clean] = handle.read(_IMAGE_HEAD_BYTES)
+        return heads
+    for name in names:
+        try:
+            heads[name] = read_archive_entry(
+                archive, name, password=password, limit=_IMAGE_HEAD_BYTES)
+        except Exception:  # noqa: BLE001 - 加密/损坏的图尺寸未知，不中断列表
+            heads[name] = b""
+    return heads
+
+
+def list_archive_images(archive: Path,
+                        password: str | None = None) -> list[ArchiveImage]:
+    """不解压列出包内所有图片及尺寸（学 HoneyView 看包内图）。
+
+    按后缀认图；单文件包（如 photo.png.gz）内层名没后缀时嗅探文件头。
+    加密/损坏导致读不到头的图片仍会列出，只是尺寸未知，不崩溃。
+    """
+    entries = [e for e in inspect_archive(archive) if not e.is_dir]
+    images = [e for e in entries
+              if Path(e.name).suffix.lower() in IMAGE_EXTENSIONS]
+    if not images and _single_format(archive) and entries:
+        head = read_archive_entry(archive, entries[0].name,
+                                  limit=_IMAGE_HEAD_BYTES)
+        if image_dimensions(head):
+            images = entries[:1]
+    heads = _image_heads(archive, [e.name for e in images], password)
+    result = []
+    for entry in images:
+        found = image_dimensions(heads.get(entry.name, b""))
+        if found:
+            fmt, width, height = found
+            result.append(ArchiveImage(entry.name, entry.size,
+                                       entry.compressed, fmt, width, height))
+        else:
+            result.append(ArchiveImage(entry.name, entry.size, entry.compressed))
+    return result
+
+
+@dataclass
+class ArchiveImageExtract:
+    """从包里提取一张图片的结果。"""
+
+    name: str
+    ok: bool
+    output: Path | None = None
+    error: str = ""
+
+
+def extract_archive_image(archive: Path, name: str, output: Path,
+                          password: str | None = None) -> Path:
+    """把包内一张图片提取到 output（不解压整个包）。"""
+    if Path(name).suffix.lower() not in IMAGE_EXTENSIONS:
+        raise ValueError(f"这不是图片文件：{name}")
+    if archive.resolve() == output.resolve():
+        raise ValueError("提取目标不能覆盖压缩包本身")
+    data = read_archive_entry(archive, name, password=password)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(data)
+    return output
+
+
+def extract_archive_images(archive: Path, output_dir: Path,
+                           password: str | None = None
+                           ) -> list[ArchiveImageExtract]:
+    """把包内图片全部提取到 output_dir（平铺，同名自动加 -2/-3）。
+
+    单张失败（加密、损坏）只记录不中断其余；不覆盖已有文件。
+    """
+    images = list_archive_images(archive, password=password)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    used: set[str] = set()
+    results: list[ArchiveImageExtract] = []
+    for image in images:
+        base = Path(image.name.replace("\\", "/")).name or "image"
+        stem, suffix = Path(base).stem, Path(base).suffix
+        candidate, number = base, 2
+        while candidate.lower() in used or (output_dir / candidate).exists():
+            candidate = f"{stem}-{number}{suffix}"
+            number += 1
+        used.add(candidate.lower())
+        try:
+            target = extract_archive_image(
+                archive, image.name, output_dir / candidate, password=password)
+            results.append(ArchiveImageExtract(image.name, True, target))
+        except Exception as exc:  # noqa: BLE001 - 单张失败不中断批量提取
+            results.append(ArchiveImageExtract(
+                image.name, False, None, str(exc) or exc.__class__.__name__))
+    return results
+
+
+@dataclass
+class ImageFileInfo:
+    """一张本地图片文件的信息。"""
+
+    path: Path
+    format: str | None
+    width: int | None
+    height: int | None
+    size: int
+    mode: str = ""
+    frames: int = 1
+
+    def describe(self) -> str:
+        dims = f"{self.width}x{self.height}" if self.width else "尺寸未知"
+        extra = f"，{self.frames} 帧" if self.frames > 1 else ""
+        mode = f"，模式 {self.mode}" if self.mode else ""
+        return (f"{self.path.name}  {self.format or '未知格式'} {dims}"
+                f"{mode}{extra}  {self.size} 字节")
+
+
+def describe_image_file(path: Path) -> ImageFileInfo:
+    """看一张本地图片的格式/尺寸/大小；装了 Pillow 还报模式与帧数。"""
+    if not path.exists():
+        raise FileNotFoundError(f"找不到文件：{path}")
+    with path.open("rb") as fh:
+        head = fh.read(_IMAGE_HEAD_BYTES)
+    found = image_dimensions(head)
+    fmt, width, height = found if found else (None, None, None)
+    mode, frames = "", 1
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            # 格式名与文件头识别保持一致（Pillow 写 WEBP，这里统一 WebP）
+            fmt = fmt or {"WEBP": "WebP"}.get(img.format, img.format)
+            width, height = img.size
+            mode = img.mode
+            frames = getattr(img, "n_frames", 1)
+    except ImportError:
+        pass  # 没 Pillow 就只用文件头识别
+    except Exception as exc:  # noqa: BLE001 - Pillow 打不开说明不是完好图片
+        if not found:
+            raise ValueError(f"不是可识别的图片：{path}") from exc
+    if not found and not fmt:
+        raise ValueError(f"不是可识别的图片：{path}")
+    return ImageFileInfo(path, fmt, width, height, path.stat().st_size,
+                         mode, frames)
+
+
+def _require_pillow():
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise MissingDependencyError(
+            "图片转换/压缩需要安装 Pillow：pip install Pillow") from exc
+    return Image, ImageOps
+
+
+def _normalize_image_format(fmt: str) -> tuple[str, str]:
+    key = fmt.lower().lstrip(".")
+    if key not in IMAGE_OUTPUT_FORMATS:
+        raise ValueError(
+            "不支持的图片输出格式：" + fmt + "（支持 "
+            + "/".join(sorted(set(IMAGE_OUTPUT_FORMATS))) + "）")
+    return IMAGE_OUTPUT_FORMATS[key]
+
+
+@dataclass
+class ImageConvertResult:
+    """单张图片转换/压缩的结果。"""
+
+    source: Path
+    ok: bool
+    output: Path | None = None
+    error: str = ""
+    source_size: int = 0
+    output_size: int = 0
+    width: int = 0
+    height: int = 0
+    note: str = ""
+
+
+def convert_image(source: Path, output: Path, quality: int = 85,
+                  max_width: int | None = None, max_height: int | None = None,
+                  scale: float | None = None) -> ImageConvertResult:
+    """转换/压缩单张图片（jpg/png/webp/bmp/gif/tiff 互转）。
+
+    quality 1-100 主要影响 jpg/webp；max_width/max_height 只缩小不放大；
+    scale 是百分比（如 50 缩一半）。自动按 EXIF 方向摆正，输出不带
+    EXIF/GPS 等元数据。动图只取第一帧并在 note 里说明。
+    先写临时文件再改名，失败不留半截文件，也绝不覆盖原图。
+    """
+    if not source.exists():
+        raise FileNotFoundError(f"找不到图片：{source}")
+    if source.resolve() == output.resolve():
+        raise ValueError("输出不能覆盖原图，请换一个输出路径")
+    if not 1 <= quality <= 100:
+        raise ValueError("quality 必须在 1-100 之间")
+    for label, value in (("max_width", max_width), ("max_height", max_height)):
+        if value is not None and value <= 0:
+            raise ValueError(f"{label} 必须大于 0")
+    if scale is not None and not 0 < scale <= 400:
+        raise ValueError("scale 必须是 0-400 之间的百分比")
+    pil_format, _ext = _normalize_image_format(output.suffix)
+    Image, ImageOps = _require_pillow()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    note = ""
+    try:
+        with Image.open(source) as opened:
+            frames = getattr(opened, "n_frames", 1)
+            if frames > 1:
+                note = f"动图共 {frames} 帧，只转换了第一帧"
+            img = ImageOps.exif_transpose(opened)
+            img.load()
+    except MissingDependencyError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 损坏/不是图片统一报错
+        raise ValueError(f"打不开这张图片（可能已损坏）：{source}") from exc
+    width, height = img.size
+    if scale is not None:
+        width = max(1, round(width * scale / 100))
+        height = max(1, round(height * scale / 100))
+    if max_width is not None or max_height is not None:
+        ratio = min(1.0,
+                    (max_width / width) if max_width else 1.0,
+                    (max_height / height) if max_height else 1.0)
+        width = max(1, round(width * ratio))
+        height = max(1, round(height * ratio))
+    if (width, height) != img.size:
+        img = img.resize((width, height), Image.LANCZOS)
+    if pil_format in ("JPEG", "BMP"):
+        if img.mode in ("RGBA", "LA", "PA") or (
+                img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.split()[-1])
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+    elif pil_format == "GIF" and img.mode not in ("P", "L"):
+        img = img.convert("P", palette=Image.ADAPTIVE)
+    save_kwargs: dict = {}
+    if pil_format == "JPEG":
+        save_kwargs = {"quality": quality, "optimize": True, "progressive": True}
+    elif pil_format == "WEBP":
+        save_kwargs = ({"lossless": True, "method": 4} if quality >= 100
+                       else {"quality": quality, "method": 4})
+    elif pil_format == "PNG":
+        save_kwargs = {"optimize": True, "compress_level": 6}
+    fd, tmp_name = tempfile.mkstemp(prefix="zip-tool-img-",
+                                    dir=str(output.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        img.save(tmp, format=pil_format, **save_kwargs)
+        os.replace(tmp, output)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return ImageConvertResult(
+        source, True, output, "", source.stat().st_size,
+        output.stat().st_size, width, height, note)
+
+
+def batch_convert_images(inputs: list[Path], output_dir: Path,
+                         fmt: str = "webp", quality: int = 85,
+                         max_width: int | None = None,
+                         max_height: int | None = None,
+                         scale: float | None = None,
+                         progress=None, cancel_event=None
+                         ) -> list[ImageConvertResult]:
+    """批量图片格式转换/压缩（学 HoneyView 批量转换+缩放）。
+
+    inputs 可以是图片文件或文件夹（文件夹递归收集图片）。每张独立
+    处理，单张失败不中断其余；同名/已有文件自动加 -2/-3，绝不
+    覆盖原图或已有文件。没装 Pillow 时直接抛 MissingDependencyError
+    并给出安装命令，不会生成一堆失败结果。
+    """
+    _pil_format, ext = _normalize_image_format(fmt)
+    _require_pillow()  # 先确认依赖，缺了立刻明确提示
+    if not inputs:
+        raise ValueError("至少要给一张图片或一个文件夹")
+    sources: list[Path] = []
+    results: list[ImageConvertResult] = []
+    for item in inputs:
+        if item.is_dir():
+            sources += [f for f in sorted(item.rglob("*"))
+                        if f.is_file()
+                        and f.suffix.lower() in IMAGE_EXTENSIONS]
+        elif item.exists():
+            sources.append(item)
+        else:
+            results.append(ImageConvertResult(
+                item, False, None, f"找不到：{item}"))
+    if not sources and not results:
+        raise ValueError("没找到可转换的图片（文件夹里没有 jpg/png/webp/bmp 等图片）")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    used: set[str] = set()
+    for index, source in enumerate(sources, 1):
+        _check_cancel(cancel_event)
+        candidate, number = source.stem + ext, 2
+        while candidate.lower() in used or (output_dir / candidate).exists():
+            candidate = f"{source.stem}-{number}{ext}"
+            number += 1
+        used.add(candidate.lower())
+        try:
+            results.append(convert_image(
+                source, output_dir / candidate, quality=quality,
+                max_width=max_width, max_height=max_height, scale=scale))
+        except InterruptedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单张失败不中断批量
+            results.append(ImageConvertResult(
+                source, False, None, str(exc) or exc.__class__.__name__,
+                source.stat().st_size if source.exists() else 0))
+        _report(progress, index, len(sources), source.name)
+    return results
 
 
 def write_context_menu(output_dir: Path, platform: str = "windows") -> Path:

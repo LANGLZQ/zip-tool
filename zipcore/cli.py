@@ -8,8 +8,10 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-from .core import (VERSION, batch_extract, compress, convert_archive, extract,
-                   inspect_archive, join_parts, list_contents, preview_entry,
+from .core import (VERSION, batch_convert_images, batch_extract, compress,
+                   convert_archive, describe_image_file, extract,
+                   extract_archive_images, inspect_archive, join_parts,
+                   list_archive_images, list_contents, preview_entry,
                    repair_zip, safety_report, sha256_file, smart_extract,
                    split_file, test_archive, write_context_menu, zip_add,
                    zip_remove)
@@ -90,6 +92,33 @@ def main(argv: list[str] | None = None) -> int:
     p_batch.add_argument("archives", nargs="+", type=Path, help="要解压的压缩包")
     p_batch.add_argument("--password", nargs="?", const="__PROMPT__", help="解压密码；不写值则输入时不回显")
 
+    p_images = sub.add_parser("images", help="不解压列出包内图片及尺寸（学 HoneyView）")
+    p_images.add_argument("archive", type=Path)
+    p_images.add_argument("--extract-dir", type=Path, default=None,
+                          help="顺便把包内图片全部提取到这个目录")
+    p_images.add_argument("--password", nargs="?", const="__PROMPT__", help="解压密码；不写值则输入时不回显")
+
+    p_img_info = sub.add_parser("image-info", help="看本地图片的格式/尺寸/大小")
+    p_img_info.add_argument("files", nargs="+", type=Path)
+
+    p_img_convert = sub.add_parser(
+        "image-convert", aliases=["img-convert"],
+        help="批量图片格式转换/压缩（jpg/png/webp/bmp 互转，需 Pillow）")
+    p_img_convert.add_argument("output_dir", type=Path, help="输出目录")
+    p_img_convert.add_argument("inputs", nargs="+", type=Path,
+                               help="图片文件或装图片的文件夹")
+    p_img_convert.add_argument("--format", default="webp",
+                               choices=["jpg", "jpeg", "png", "webp", "bmp", "gif", "tiff"],
+                               help="输出格式，默认 webp")
+    p_img_convert.add_argument("--quality", type=int, default=85,
+                               help="质量 1-100（主要影响 jpg/webp），默认 85")
+    p_img_convert.add_argument("--max-width", type=int, default=None,
+                               help="最大宽度（像素），只缩小不放大")
+    p_img_convert.add_argument("--max-height", type=int, default=None,
+                               help="最大高度（像素），只缩小不放大")
+    p_img_convert.add_argument("--scale", type=float, default=None,
+                               help="缩放百分比，如 50 缩一半")
+
     sub.add_parser("gui", help="打开图形界面")
     sub.add_parser("version", help="显示版本")
 
@@ -116,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"文件数：{len(entries)}，解压后：{total} 字节，压缩包：{packed} 字节")
             for e in entries:
                 print(f"  {e.name}  {e.size} -> {e.compressed} 字节")
-            problems = safety_report(args.archive)
+            problems = safety_report(args.archive, entries=entries)
             print("安全检查：" + ("；".join(problems) if problems else "没发现问题 ✅"))
         elif args.command == "test":
             ok = test_archive(args.archive)
@@ -164,12 +193,64 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"❌ {item.archive}：{item.error}")
             print(f"批量解压完成：成功 {len(results) - failed} 个，失败 {failed} 个")
             return 1 if failed else 0
+        elif args.command == "images":
+            images = list_archive_images(args.archive, password=args.password)
+            if not images:
+                print("包里没有图片")
+            for image in images:
+                print(image.describe())
+            if images:
+                total = sum(i.size for i in images)
+                print(f"共 {len(images)} 张图片，合计 {total} 字节")
+            if args.extract_dir is not None:
+                results = extract_archive_images(
+                    args.archive, args.extract_dir, password=args.password)
+                failed = 0
+                for item in results:
+                    if item.ok:
+                        print(f"✅ {item.name} -> {item.output}")
+                    else:
+                        failed += 1
+                        print(f"❌ {item.name}：{item.error}")
+                print(f"提取完成：成功 {len(results) - failed} 张，失败 {failed} 张")
+                return 1 if failed else 0
+        elif args.command == "image-info":
+            failed = 0
+            for file in args.files:
+                try:
+                    print(describe_image_file(file).describe())
+                except (FileNotFoundError, ValueError) as exc:
+                    failed += 1
+                    print(f"❌ {file}：{exc}")
+            return 1 if failed else 0
+        elif args.command in ("image-convert", "img-convert"):
+            results = batch_convert_images(
+                args.inputs, args.output_dir, fmt=args.format,
+                quality=args.quality, max_width=args.max_width,
+                max_height=args.max_height, scale=args.scale)
+            failed = 0
+            for item in results:
+                if item.ok:
+                    saved = item.source_size - item.output_size
+                    note = f"（{item.note}）" if item.note else ""
+                    print(f"✅ {item.source.name} -> {item.output} "
+                          f"{item.width}x{item.height}，"
+                          f"{item.source_size} -> {item.output_size} 字节"
+                          f"（{'省' if saved >= 0 else '多'} {abs(saved)} 字节）{note}")
+                else:
+                    failed += 1
+                    print(f"❌ {item.source}：{item.error}")
+            print(f"批量图片转换完成：成功 {len(results) - failed} 张，失败 {failed} 张")
+            return 1 if failed else 0
         elif args.command == "version":
             print(f"小狗压缩工具 v{VERSION}")
         elif args.command == "gui":
             return run_gui()
     except (FileNotFoundError, ValueError, InterruptedError, OSError,
+            RuntimeError, NotImplementedError,
             zipfile.BadZipFile, tarfile.TarError, EOFError) as exc:
+        # RuntimeError 多为加密包密码不对，NotImplementedError 为不支持的
+        # 压缩方法：都给一句人话报错退出，不抛 traceback 崩溃
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     return 0
