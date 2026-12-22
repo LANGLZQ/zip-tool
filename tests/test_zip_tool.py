@@ -470,6 +470,185 @@ class V51Test(unittest.TestCase):
             extract(sneaky, out_dir)
         self.assertFalse((outside / "evil.txt").exists())
 
-    def test_version_510(self):
+    def test_version_520(self):
         from zip_tool import VERSION
-        self.assertEqual(VERSION, "5.1.0")
+        self.assertEqual(VERSION, "5.2.0")
+
+
+class V52Test(unittest.TestCase):
+    """v5.2：包内图片预览、批量图片转换/压缩、GUI 新按钮入口。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("未安装 Pillow")
+        self.Image = Image
+        # 一张带透明通道的 PNG、一张 JPG、一个文本文件
+        Image.new("RGBA", (120, 80), (255, 0, 0, 128)).save(self.base / "red.png")
+        Image.new("RGB", (200, 100), (0, 128, 255)).save(
+            self.base / "blue.jpg", quality=92)
+        (self.base / "note.txt").write_text("不是图片", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_archive(self, name="pics.zip"):
+        folder = self.base / "album"
+        folder.mkdir(exist_ok=True)
+        self.Image.new("RGB", (64, 48), (0, 255, 0)).save(folder / "green.bmp")
+        self.Image.new("RGB", (50, 50), (255, 255, 0)).save(folder / "yellow.webp")
+        return compress(self.base / name,
+                        [self.base / "red.png", self.base / "blue.jpg",
+                         self.base / "note.txt", folder], workers=1)
+
+    # --- 包内图片预览（学 HoneyView/Bandizip） ---
+    def test_list_archive_images_zip_and_tar(self):
+        from zip_tool import list_archive_images
+        for name in ("pics.zip", "pics.tar.gz"):
+            archive = self._make_archive(name)
+            images = {i.name: i for i in list_archive_images(archive)}
+            self.assertEqual(
+                sorted(images),
+                ["album/green.bmp", "album/yellow.webp", "blue.jpg", "red.png"],
+                name)
+            self.assertEqual((images["red.png"].format, images["red.png"].width,
+                              images["red.png"].height), ("PNG", 120, 80))
+            self.assertEqual((images["blue.jpg"].width,
+                              images["blue.jpg"].height), (200, 100))
+            self.assertEqual(images["album/green.bmp"].format, "BMP")
+            self.assertEqual(images["album/yellow.webp"].format, "WebP")
+            self.assertGreater(images["red.png"].size, 0)
+
+    def test_extract_archive_images_and_cli(self):
+        from zip_tool import extract_archive_image, extract_archive_images
+        from zipcore.cli import main as cli_main
+        archive = self._make_archive()
+        out = self.base / "extracted"
+        (out).mkdir()
+        (out / "red.png").write_bytes("已有文件不能被覆盖".encode("utf-8"))
+        results = extract_archive_images(archive, out)
+        self.assertTrue(all(r.ok for r in results))
+        self.assertEqual((out / "red.png").read_bytes(), "已有文件不能被覆盖".encode("utf-8"))
+        self.assertTrue((out / "red-2.png").exists())  # 同名自动改名
+        self.assertTrue((out / "green.bmp").exists())  # 平铺提取
+        single = extract_archive_image(archive, "blue.jpg",
+                                       self.base / "one/blue.jpg")
+        self.assertEqual(single.read_bytes(),
+                         (self.base / "blue.jpg").read_bytes())
+        with self.assertRaises(ValueError):
+            extract_archive_image(archive, "note.txt", self.base / "x.txt")
+        self.assertEqual(cli_main(["images", str(archive)]), 0)
+        cli_out = self.base / "cli-extracted"
+        self.assertEqual(cli_main(["images", str(archive),
+                                   "--extract-dir", str(cli_out)]), 0)
+        self.assertEqual(len(list(cli_out.iterdir())), 4)
+        empty = compress(self.base / "empty.zip", [self.base / "note.txt"],
+                         workers=1)
+        self.assertEqual(cli_main(["images", str(empty)]), 0)  # 没图不报错
+
+    def test_image_dimensions_formats_and_preview_cap(self):
+        import io
+        from zip_tool import image_dimensions, preview_entry
+        for fmt, size in (("PNG", (33, 17)), ("JPEG", (40, 30)),
+                          ("GIF", (21, 9)), ("BMP", (18, 12)),
+                          ("WEBP", (44, 22)), ("TIFF", (26, 14))):
+            buf = io.BytesIO()
+            self.Image.new("RGB", size, (1, 2, 3)).save(buf, format=fmt)
+            found = image_dimensions(buf.getvalue())
+            self.assertIsNotNone(found, fmt)
+            self.assertEqual(found[1:], size, fmt)
+        self.assertIsNone(image_dimensions(b"not an image at all"))
+        # 预览大文本只读文件头：返回长度受 limit 约束，不整文件读入
+        big = self.base / "big.txt"
+        big.write_text("字" * 100000, encoding="utf-8")
+        archive = compress(self.base / "big.zip", [big], workers=1)
+        self.assertEqual(len(preview_entry(archive, "big.txt", limit=100)), 100)
+        archive = self._make_archive()
+        self.assertIn("120x80", preview_entry(archive, "red.png"))
+
+    # --- 批量图片转换/压缩（学 HoneyView/ImageGlass） ---
+    def test_batch_convert_formats_resize_and_alpha(self):
+        from zip_tool import batch_convert_images, describe_image_file
+        out = self.base / "converted"
+        results = batch_convert_images(
+            [self.base / "red.png", self.base / "blue.jpg"], out,
+            fmt="webp", quality=80, max_width=60)
+        self.assertTrue(all(r.ok for r in results))
+        for result in results:  # 只缩小：宽压到 60，高按比例
+            self.assertEqual(result.width, 60)
+            info = describe_image_file(result.output)
+            self.assertEqual((info.format, info.width), ("WebP", 60))
+        # 透明 PNG -> JPG：白底合成，不报错
+        jpg_out = self.base / "jpg-out"
+        results = batch_convert_images([self.base / "red.png"], jpg_out,
+                                       fmt="jpg", quality=90)
+        self.assertTrue(results[0].ok)
+        self.assertEqual(describe_image_file(results[0].output).mode, "RGB")
+        # scale 缩放 + bmp 输出
+        bmp_out = self.base / "bmp-out"
+        results = batch_convert_images([self.base / "blue.jpg"], bmp_out,
+                                       fmt="bmp", scale=50)
+        self.assertEqual((results[0].width, results[0].height), (100, 50))
+        # 同目录同格式转换绝不覆盖原图
+        before = (self.base / "red.png").read_bytes()
+        results = batch_convert_images([self.base / "red.png"], self.base,
+                                       fmt="png")
+        self.assertTrue(results[0].ok)
+        self.assertNotEqual(results[0].output.name, "red.png")
+        self.assertEqual((self.base / "red.png").read_bytes(), before)
+
+    def test_batch_convert_folder_failures_and_cli(self):
+        from zipcore.cli import main as cli_main
+        folder = self.base / "photos"
+        (folder / "sub").mkdir(parents=True)
+        self.Image.new("RGB", (30, 30)).save(folder / "a.png")
+        self.Image.new("RGB", (30, 30)).save(folder / "sub" / "b.jpg")
+        (folder / "broken.png").write_bytes(b"junk not png")
+        out = self.base / "batch-out"
+        self.assertEqual(cli_main(["image-convert", str(out), str(folder),
+                                   "--format", "webp", "--quality", "70"]), 1)
+        self.assertTrue((out / "a.webp").exists())       # 坏图不中断其余
+        self.assertTrue((out / "b.webp").exists())       # 递归收集子文件夹
+        self.assertEqual(cli_main(["image-info", str(self.base / "red.png")]), 0)
+        self.assertEqual(cli_main(["image-info", str(self.base / "note.txt")]), 1)
+        self.assertEqual(cli_main(["img-convert", str(self.base / "o2"),
+                                   str(self.base / "red.png")]), 0)  # 别名可用
+
+    def test_convert_validation_and_missing_pillow(self):
+        from unittest import mock
+        from zip_tool import (MissingDependencyError, batch_convert_images,
+                              convert_image, list_archive_images)
+        with self.assertRaises(ValueError):
+            convert_image(self.base / "red.png", self.base / "red.png")
+        with self.assertRaises(ValueError):
+            convert_image(self.base / "red.png", self.base / "x.webp",
+                          quality=0)
+        with self.assertRaises(ValueError):
+            batch_convert_images([self.base / "red.png"], self.base / "o",
+                                 fmt="xyz")
+        archive = self._make_archive()
+        with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None,
+                                           "PIL.ImageOps": None}):
+            with self.assertRaises(MissingDependencyError) as ctx:
+                batch_convert_images([self.base / "red.png"],
+                                     self.base / "o3", fmt="webp")
+            self.assertIn("pip install Pillow", str(ctx.exception))
+            # 没 Pillow 也能列包内图片尺寸（标准库解析文件头）
+            self.assertEqual(len(list_archive_images(archive)), 4)
+
+    def test_gui_button_groups_and_themes(self):
+        from zipcore.gui import BUTTON_GROUPS, THEMES
+        labels = [label for _group, group in BUTTON_GROUPS for label in group]
+        for expected in ("ZIP 修复抢救", "批量解压", "包内图片预览",
+                         "批量图片转换/压缩", "压缩文件", "智能解压"):
+            self.assertIn(expected, labels)
+        self.assertEqual(set(THEMES["light"]), set(THEMES["dark"]))
+
+    def test_safety_report_with_precomputed_entries(self):
+        archive = self._make_archive()
+        entries = inspect_archive(archive)
+        self.assertEqual(safety_report(archive, entries=entries),
+                         safety_report(archive))
