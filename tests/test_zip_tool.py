@@ -470,9 +470,9 @@ class V51Test(unittest.TestCase):
             extract(sneaky, out_dir)
         self.assertFalse((outside / "evil.txt").exists())
 
-    def test_version_520(self):
+    def test_version_530(self):
         from zip_tool import VERSION
-        self.assertEqual(VERSION, "5.2.0")
+        self.assertEqual(VERSION, "5.4.0")
 
 
 class V52Test(unittest.TestCase):
@@ -652,3 +652,454 @@ class V52Test(unittest.TestCase):
         entries = inspect_archive(archive)
         self.assertEqual(safety_report(archive, entries=entries),
                          safety_report(archive))
+
+
+class V53Test(unittest.TestCase):
+    """v5.3：文件管理器浏览、剪贴板粘贴压缩、压缩包注释、压缩密码箱。
+
+    学 7-Zip/PeaZip 双栏浏览、WinRAR 粘贴文件、Bandizip/PeaZip 注释、
+    Bandizip Pro/PeaZip 密码管理。截图/桌面宠物不契合，不做。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        (self.base / "a.txt").write_text("A", encoding="utf-8")
+        (self.base / "b.log").write_text("loglog", encoding="utf-8")
+        (self.base / ".hidden").write_text("h", encoding="utf-8")
+        folder = self.base / "docs"
+        folder.mkdir()
+        (folder / "c.txt").write_text("C", encoding="utf-8")
+        (folder / "d.txt").write_text("D", encoding="utf-8")
+        self.archive = compress(
+            self.base / "pack.zip",
+            [self.base / "a.txt", self.base / "b.log", folder], workers=1)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # --- 文件管理器式浏览 + 选中压缩/解压 ---
+    def test_browse_directory_filter_sort_hidden(self):
+        from zip_tool import browse_directory, format_size, is_archive_path
+        entries = browse_directory(self.base)
+        names = [e.name for e in entries]
+        self.assertEqual(names[0], "docs")          # 文件夹排前面
+        self.assertNotIn(".hidden", names)          # 默认不显示隐藏
+        self.assertIn(".hidden", [e.name for e in
+                                  browse_directory(self.base,
+                                                   show_hidden=True)])
+        pack = next(e for e in entries if e.name == "pack.zip")
+        self.assertTrue(pack.is_archive)
+        self.assertTrue(is_archive_path(pack.path))
+        self.assertGreater(pack.size, 0)
+        filtered = browse_directory(self.base, filter_text="TXT")
+        self.assertEqual([e.name for e in filtered], ["a.txt"])
+        by_size = browse_directory(self.base, sort="size")
+        self.assertEqual(by_size[0].name, "docs")
+        self.assertEqual(format_size(1536), "1.5 KB")
+        with self.assertRaises(FileNotFoundError):
+            browse_directory(self.base / "不存在")
+        with self.assertRaises(ValueError):
+            browse_directory(self.base / "a.txt")
+        with self.assertRaises(ValueError):
+            browse_directory(self.base, sort="乱排")
+
+    def test_extract_selected_file_folder_and_safety(self):
+        from zip_tool import extract_selected
+        out = self.base / "sel"
+        written = extract_selected(self.archive, ["a.txt", "docs"], out)
+        self.assertEqual(sorted(p.name for p in written),
+                         ["a.txt", "c.txt", "d.txt"])  # 选文件夹带全部
+        self.assertEqual((out / "docs/c.txt").read_text(encoding="utf-8"),
+                         "C")
+        self.assertFalse((out / "b.log").exists())      # 没选的不解
+        with self.assertRaises(ValueError):
+            extract_selected(self.archive, ["不存在.txt"], self.base / "x")
+        with self.assertRaises(ValueError):
+            extract_selected(self.archive, [], self.base / "x")
+        # tar 也能选中解压；穿越条目拒绝
+        tar = compress(self.base / "pack.tar.gz",
+                       [self.base / "a.txt", self.base / "b.log"], workers=1)
+        written = extract_selected(tar, ["b.log"], self.base / "sel-tar")
+        self.assertEqual([p.name for p in written], ["b.log"])
+        evil = self.base / "evil.zip"
+        with zipfile.ZipFile(evil, "w") as zf:
+            zf.writestr("../evil.txt", "bad")
+        with self.assertRaises(ValueError):
+            extract_selected(evil, ["../evil.txt"], self.base / "sel-evil")
+        self.assertFalse((self.base / "evil.txt").exists())
+
+    # --- 剪贴板文件列表粘贴压缩 ---
+    def test_parse_clipboard_forms(self):
+        from zip_tool import parse_clipboard_file_list
+        text = ("copy\n"
+                f"file://{self.base}/a.txt\n"
+                f'"{self.base}/b.log"\n'
+                f"{self.base}/a.txt\n"          # 重复去重
+                "# 注释行\n\n")
+        paths = parse_clipboard_file_list(text)
+        self.assertEqual(paths, [self.base / "a.txt", self.base / "b.log"])
+        spaced = parse_clipboard_file_list(
+            "file:///tmp/%E4%B8%AD%E6%96%87%20a.txt")
+        self.assertEqual(str(spaced[0]), "/tmp/中文 a.txt")
+        win = parse_clipboard_file_list("file:///C:/Users/x/a.txt")
+        self.assertEqual(str(win[0]), "C:/Users/x/a.txt")
+        as_json = parse_clipboard_file_list('["/tmp/x.txt", "/tmp/y.txt"]')
+        self.assertEqual([str(p) for p in as_json],
+                         ["/tmp/x.txt", "/tmp/y.txt"])
+        self.assertEqual(parse_clipboard_file_list(""), [])
+        self.assertEqual(parse_clipboard_file_list("cut\n"), [])
+
+    def test_clipboard_compress_and_cli_simulation(self):
+        from zip_tool import compress_clipboard_files
+        from zipcore.cli import main as cli_main
+        out = self.base / "clip.zip"
+        result = compress_clipboard_files(
+            out, paths=[self.base / "a.txt", self.base / "不存在.txt",
+                        self.base / "docs"])
+        self.assertEqual(len(result.used), 2)
+        self.assertEqual(len(result.missing), 1)   # 不存在的跳过并报告
+        self.assertEqual(sorted(list_contents(out)),
+                         ["a.txt", "docs/c.txt", "docs/d.txt"])
+        with self.assertRaises(ValueError):        # 全不存在：报错不留空包
+            compress_clipboard_files(self.base / "empty.zip",
+                                     paths=[self.base / "不存在.txt"])
+        self.assertFalse((self.base / "empty.zip").exists())
+        # CLI 模拟剪贴板：--list-file（uri-list 形态）
+        list_file = self.base / "clip.txt"
+        list_file.write_text(f"file://{self.base}/a.txt\n"
+                             f"{self.base}/b.log\n", encoding="utf-8")
+        self.assertEqual(cli_main(["clipboard-list",
+                                   "--list-file", str(list_file)]), 0)
+        cli_out = self.base / "clip-cli.zip"
+        self.assertEqual(cli_main(["clipboard-compress", str(cli_out),
+                                   "--list-file", str(list_file),
+                                   "--comment", "剪贴板来的"]), 0)
+        from zip_tool import get_archive_comment
+        self.assertEqual(get_archive_comment(cli_out), "剪贴板来的")
+
+    # --- 压缩包注释 / 笔记 ---
+    def test_archive_and_entry_comment(self):
+        from zip_tool import (get_archive_comment, get_entry_comment,
+                              set_archive_comment, set_entry_comment,
+                              zip_add)
+        from zipcore.cli import main as cli_main
+        self.assertEqual(get_archive_comment(self.archive), "")
+        set_archive_comment(self.archive, "这是笔记：2026 备份\n第二行")
+        self.assertEqual(get_archive_comment(self.archive),
+                         "这是笔记：2026 备份\n第二行")
+        # 压缩时直接带注释；非 zip 带注释明确报错
+        noted = compress(self.base / "noted.zip", [self.base / "a.txt"],
+                         workers=1, comment="压缩时写的")
+        self.assertEqual(get_archive_comment(noted), "压缩时写的")
+        with self.assertRaises(ValueError):
+            compress(self.base / "noted.tar.gz", [self.base / "a.txt"],
+                     comment="tar 没注释字段")
+        # 条目注释 + 包内编辑不丢注释
+        set_entry_comment(self.archive, "a.txt", "重要文件")
+        self.assertEqual(get_entry_comment(self.archive, "a.txt"), "重要文件")
+        zip_add(self.archive, [self.base / "b.log"])
+        self.assertEqual(get_archive_comment(self.archive),
+                         "这是笔记：2026 备份\n第二行")
+        self.assertEqual(get_entry_comment(self.archive, "a.txt"), "重要文件")
+        # 超长报错不截断；清除；不存在条目报错
+        with self.assertRaises(ValueError):
+            set_archive_comment(self.archive, "字" * 30000)
+        set_archive_comment(self.archive, "")
+        self.assertEqual(get_archive_comment(self.archive), "")
+        with self.assertRaises(ValueError):
+            set_entry_comment(self.archive, "没有.txt", "x")
+        with self.assertRaises(ValueError):
+            get_archive_comment(self.base / "pack.tar.gz"
+                                if (self.base / "pack.tar.gz").exists()
+                                else compress(self.base / "p.tar.gz",
+                                              [self.base / "a.txt"]))
+        # CLI 读写
+        self.assertEqual(cli_main(["comment", str(self.archive),
+                                   "--set", "CLI 注释"]), 0)
+        self.assertEqual(get_archive_comment(self.archive), "CLI 注释")
+        self.assertEqual(cli_main(["comment", str(self.archive)]), 0)
+        self.assertEqual(cli_main(["comment", str(self.archive),
+                                   "--entry", "a.txt",
+                                   "--set", "条目 CLI"]), 0)
+        self.assertEqual(get_entry_comment(self.archive, "a.txt"), "条目 CLI")
+        self.assertEqual(cli_main(["comment", str(self.archive),
+                                   "--clear"]), 0)
+        self.assertEqual(get_archive_comment(self.archive), "")
+
+    # --- 强密码 + 加密密码箱 ---
+    def test_password_gen_and_vault(self):
+        from zip_tool import (generate_password, password_strength,
+                              vault_add, vault_get, vault_list, vault_remove)
+        generated = generate_password(24)
+        self.assertEqual(len(generated), 24)
+        self.assertEqual(password_strength(generated), "强")
+        self.assertNotEqual(generate_password(24), generate_password(24))
+        with self.assertRaises(ValueError):
+            generate_password(4)
+        vault = self.base / "vault.json"
+        names = vault_add(vault, "主密码-测试", "工作备份包", "s3cret-压缩密码",
+                          iterations=1000)
+        self.assertEqual(names, ["工作备份包"])
+        vault_add(vault, "主密码-测试", "照片包", "photo-pw", iterations=1000)
+        self.assertEqual(vault_list(vault, "主密码-测试"),
+                         ["工作备份包", "照片包"])
+        self.assertEqual(vault_get(vault, "主密码-测试", "工作备份包"),
+                         "s3cret-压缩密码")
+        raw = vault.read_text(encoding="utf-8")
+        self.assertNotIn("s3cret", raw)        # 明文密码绝不落盘
+        self.assertNotIn("主密码", raw)          # 主密码也不落盘
+        with self.assertRaises(ValueError):    # 主密码不对
+            vault_list(vault, "错的主密码")
+        with self.assertRaises(ValueError):    # 名称不存在
+            vault_get(vault, "主密码-测试", "没有的")
+        # 篡改密文 -> 校验失败
+        import json as json_module
+        doc = json_module.loads(raw)
+        doc["ciphertext"] = doc["ciphertext"][:-4] + "AAAA"
+        vault.write_text(json_module.dumps(doc), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            vault_list(vault, "主密码-测试")
+        # 删除（重建一个干净的箱）
+        vault2 = self.base / "vault2.json"
+        vault_add(vault2, "m", "a包", "pw1", iterations=1000)
+        vault_add(vault2, "m", "b包", "pw2", iterations=1000)
+        self.assertEqual(vault_remove(vault2, "m", "a包"), ["b包"])
+        with self.assertRaises(ValueError):
+            vault_add(vault2, "m", "", "pw", iterations=1000)
+
+    def test_vault_and_browse_cli(self):
+        from unittest import mock
+        import zipcore.cli as cli_module
+        from zipcore.cli import main as cli_main
+        self.assertEqual(cli_main(["browse", str(self.base)]), 0)
+        self.assertEqual(cli_main(["browse", str(self.base),
+                                   "--filter", "pack"]), 0)
+        out = self.base / "cli-sel"
+        self.assertEqual(cli_main(["extract-selected", str(self.archive),
+                                   str(out), "docs/c.txt"]), 0)
+        self.assertTrue((out / "docs/c.txt").exists())
+        self.assertEqual(cli_main(["password-gen", "--length", "16"]), 0)
+        vault = self.base / "cli-vault.json"
+        answers = iter(["主密码", "主密码", "压缩密码123"])
+        with mock.patch.object(cli_module.getpass, "getpass",
+                               side_effect=lambda _prompt="": next(answers)):
+            self.assertEqual(cli_main(["vault-add", "测试包",
+                                       "--vault", str(vault)]), 0)
+        with mock.patch.object(cli_module.getpass, "getpass",
+                               return_value="主密码"):
+            self.assertEqual(cli_main(["vault-list",
+                                       "--vault", str(vault)]), 0)
+            self.assertEqual(cli_main(["vault-get", "测试包",
+                                       "--vault", str(vault)]), 0)
+            self.assertEqual(cli_main(["vault-remove", "测试包",
+                                       "--vault", str(vault)]), 0)
+        # 新建时两次主密码不一致：取消且不建文件
+        vault3 = self.base / "cli-vault3.json"
+        answers = iter(["主密码", "不一样"])
+        with mock.patch.object(cli_module.getpass, "getpass",
+                               side_effect=lambda _prompt="": next(answers)):
+            self.assertEqual(cli_main(["vault-add", "x包",
+                                       "--vault", str(vault3)]), 1)
+        self.assertFalse(vault3.exists())
+
+    def test_gui_v53_entries_and_version(self):
+        from zip_tool import VERSION
+        from zipcore.gui import BUTTON_GROUPS, THEMES
+        self.assertEqual(VERSION, "5.4.0")
+        labels = [label for _group, group in BUTTON_GROUPS for label in group]
+        for expected in ("文件管理器（双栏）", "粘贴剪贴板压缩",
+                         "压缩包注释/笔记", "生成强密码", "压缩密码箱"):
+            self.assertIn(expected, labels)
+        groups = dict(BUTTON_GROUPS)
+        self.assertIn("密码工具", groups)
+        self.assertEqual(set(THEMES["light"]), set(THEMES["dark"]))
+
+
+class V54Test(unittest.TestCase):
+    """v5.4：重复文件/校验清单/包内搜索/分别压缩/排除与清垃圾/多哈希。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.folder = self.base / "资料"
+        (self.folder / "子目录").mkdir(parents=True)
+        (self.folder / "报告.txt").write_text(
+            "主人，这是重要报告，关键词小狗", encoding="utf-8")
+        (self.folder / "子目录" / "报告副本.txt").write_text(
+            "主人，这是重要报告，关键词小狗", encoding="utf-8")
+        (self.folder / "不同.txt").write_text("完全不同的内容啊", encoding="utf-8")
+        (self.folder / "运行.log").write_text("log log", encoding="utf-8")
+        (self.folder / ".DS_Store").write_bytes(b"junk1")
+        (self.folder / "__MACOSX").mkdir()
+        (self.folder / "__MACOSX" / "._报告.txt").write_bytes(b"junk22")
+        (self.folder / "Thumbs.db").write_bytes(b"junk333")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_hash_algorithms(self):
+        from zip_tool import hash_file
+        import hashlib
+        import zlib
+        target = self.folder / "报告.txt"
+        data = target.read_bytes()
+        self.assertEqual(hash_file(target, "md5"),
+                         hashlib.md5(data).hexdigest())
+        self.assertEqual(hash_file(target, "SHA-512"),
+                         hashlib.sha512(data).hexdigest())
+        self.assertEqual(hash_file(target, "blake2b"),
+                         hashlib.blake2b(data).hexdigest())
+        self.assertEqual(hash_file(target, "crc32"),
+                         f"{zlib.crc32(data) & 0xFFFFFFFF:08x}")
+        self.assertEqual(hash_file(target), sha256_file(target))
+        with self.assertRaises(ValueError):
+            hash_file(target, "sha999")
+        with self.assertRaises(ValueError):
+            hash_file(self.folder)
+
+    def test_find_duplicates(self):
+        from zip_tool import find_duplicates
+        groups = find_duplicates([self.folder])
+        self.assertEqual(len(groups), 1)
+        group = groups[0]
+        self.assertEqual(len(group.paths), 2)
+        self.assertEqual(group.wasted_bytes, group.size)
+        self.assertIn("可省", group.describe())
+        # min_size 过滤、坏算法报错、同一文件传两次不算重复
+        self.assertEqual(find_duplicates([self.folder], min_size=10**6), [])
+        same = self.folder / "报告.txt"
+        self.assertEqual(find_duplicates([same, same]), [])
+        with self.assertRaises(ValueError):
+            find_duplicates([self.folder], algorithm="nope")
+        with self.assertRaises(FileNotFoundError):
+            find_duplicates([self.base / "不存在"])
+
+    def test_checksum_manifest_roundtrip_and_tamper(self):
+        from zip_tool import (create_checksum_manifest,
+                              verify_checksum_manifest)
+        manifest = self.base / "清单.sha256"
+        entries = create_checksum_manifest(manifest, [self.folder / "报告.txt",
+                                                      self.folder / "不同.txt"])
+        self.assertEqual(len(entries), 2)
+        text = manifest.read_text(encoding="utf-8")
+        self.assertIn(" *资料/报告.txt", text)  # coreutils 兼容格式
+        results = verify_checksum_manifest(manifest)
+        self.assertTrue(all(r.status == "ok" for r in results))
+        # 篡改一个、删掉一个：逐个报告不中断
+        (self.folder / "报告.txt").write_text("被改了", encoding="utf-8")
+        (self.folder / "不同.txt").unlink()
+        results = verify_checksum_manifest(manifest)
+        self.assertEqual({r.status for r in results},
+                         {"mismatch", "missing"})
+        with self.assertRaises(ValueError):
+            create_checksum_manifest(self.base / "x.sha256",
+                                     [self.folder], algorithm="crc32")
+        empty_dir = self.base / "空"
+        empty_dir.mkdir()
+        with self.assertRaises(ValueError):
+            create_checksum_manifest(self.base / "y.sha256", [empty_dir])
+        self.assertFalse((self.base / "y.sha256").exists())
+
+    def test_search_archive_name_and_content(self):
+        from zip_tool import search_archive
+        archive = compress(self.base / "包.zip", [self.folder], clean_junk=True)
+        by_name = search_archive(archive, "报告")
+        self.assertEqual(len(by_name.hits), 2)
+        self.assertTrue(all(h.matched_in == "name" for h in by_name.hits))
+        by_content = search_archive(archive, "关键词小狗", content=True)
+        self.assertEqual(len(by_content.hits), 2)
+        self.assertIn("关键词小狗", by_content.hits[0].snippet)
+        regex_hits = search_archive(archive, r"报告.*\.txt", regex=True)
+        self.assertEqual(len(regex_hits.hits), 2)
+        self.assertEqual(search_archive(archive, "不存在的词").hits, [])
+        with self.assertRaises(ValueError):
+            search_archive(archive, "")
+        with self.assertRaises(ValueError):
+            search_archive(archive, "[未闭合", regex=True)
+        # 超大条目跳过计数、不崩溃
+        big = self.base / "big.zip"
+        with zipfile.ZipFile(big, "w") as zf:
+            zf.writestr("大.txt", "小狗" * 100)
+            zf.writestr("二进制.bin", b"\x00\x01dog")
+        limited = search_archive(big, "小狗", content=True,
+                                 max_content_bytes=10)
+        self.assertEqual(limited.skipped_large, 1)
+        self.assertEqual(limited.skipped_binary, 1)
+
+    def test_exclude_and_clean_junk(self):
+        archive = compress(self.base / "干净.zip", [self.folder],
+                           clean_junk=True, exclude=["*.log"])
+        names = list_contents(archive)
+        self.assertTrue(any(n.endswith("报告.txt") for n in names))
+        self.assertFalse(any(".DS_Store" in n or "__MACOSX" in n
+                             or "Thumbs.db" in n or n.endswith(".log")
+                             for n in names))
+        # tar 同样生效；排除光了明确报错不留空包
+        tar = compress(self.base / "干净.tar.gz", [self.folder],
+                       clean_junk=True)
+        self.assertFalse(any(".DS_Store" in n
+                             for n in list_contents(tar)))
+        with self.assertRaises(ValueError):
+            compress(self.base / "空.zip", [self.folder / "运行.log"],
+                     exclude=["*.log"])
+        self.assertFalse((self.base / "空.zip").exists())
+        # 不加选项时行为不变（垃圾文件照常进包，不偷偷删）
+        plain = compress(self.base / "原样.zip", [self.folder])
+        self.assertTrue(any(".DS_Store" in n
+                            for n in list_contents(plain)))
+
+    def test_compress_separate(self):
+        from zip_tool import compress_separate
+        out_dir = self.base / "分别"
+        results = compress_separate(
+            out_dir, [self.folder / "报告.txt", self.folder / "不同.txt",
+                      self.base / "不存在.txt"])
+        self.assertEqual([r.ok for r in results], [True, True, False])
+        self.assertTrue((out_dir / "报告.txt.zip").exists())
+        self.assertEqual(list_contents(out_dir / "报告.txt.zip"),
+                         ["报告.txt"])
+        # 重跑不覆盖旧包，自动 -2
+        again = compress_separate(out_dir, [self.folder / "报告.txt"])
+        self.assertEqual(again[0].output.name, "报告.txt-2.zip")
+        with self.assertRaises(ValueError):
+            compress_separate(out_dir, [self.folder], fmt="rar")
+
+    def test_v54_cli(self):
+        from zipcore.cli import main as cli_main
+        archive = compress(self.base / "cli.zip", [self.folder],
+                           clean_junk=True, exclude=["*.log"])
+        self.assertFalse(any(n.endswith(".log")
+                             for n in list_contents(archive)))
+        self.assertEqual(cli_main(["duplicates", str(self.folder)]), 0)
+        self.assertEqual(cli_main(["search", str(archive), "关键词小狗",
+                                   "--content"]), 0)
+        self.assertEqual(cli_main(["search", str(archive), "没有这个词"]), 1)
+        self.assertEqual(cli_main(["hash", "--algorithm", "md5",
+                                   str(self.folder / "报告.txt")]), 0)
+        manifest = self.base / "cli.sha256"
+        self.assertEqual(cli_main(["checksum-create", str(manifest),
+                                   str(self.folder / "报告.txt")]), 0)
+        self.assertEqual(cli_main(["checksum-verify", str(manifest)]), 0)
+        (self.folder / "报告.txt").write_text("改了", encoding="utf-8")
+        self.assertEqual(cli_main(["checksum-verify", str(manifest)]), 1)
+        sep = self.base / "cli-sep"
+        self.assertEqual(cli_main(
+            ["compress-separate", str(sep),
+             str(self.folder / "不同.txt")]), 0)
+        self.assertTrue((sep / "不同.txt.zip").exists())
+        self.assertEqual(cli_main(["version"]), 0)
+
+    def test_gui_v54_entries_and_version(self):
+        from zip_tool import VERSION
+        from zipcore.gui import BUTTON_GROUPS
+        self.assertEqual(VERSION, "5.4.0")
+        labels = [label for _group, group in BUTTON_GROUPS
+                  for label in group]
+        for expected in ("分别压缩", "包内搜索", "查找重复文件", "校验清单"):
+            self.assertIn(expected, labels)
+        # 每个按钮都有对应命令映射（源码核对，防点了没反应）
+        gui_source = (Path(__file__).resolve().parents[1]
+                      / "zipcore" / "gui.py").read_text(encoding="utf-8")
+        for label in labels:
+            self.assertIn(f'"{label}":', gui_source)
