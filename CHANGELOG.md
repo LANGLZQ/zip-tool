@@ -1,5 +1,23 @@
 # 更新日志
 
+## v5.4.0 · 2026-12-22
+- 查找重复文件（学 PeaZip duplicate finder）：`duplicates 目录... [--min-size 字节/--algorithm]`，先按大小分组只对同大小文件算哈希，符号链接跳过、硬链接/重复传入不算重复，报告组数与只留一份可省空间；只报告绝不自动删除
+- 包内搜索（学 PeaZip search in archives、好压包内文件查找）：`search 包 关键词 [--content/--regex/--case-sensitive/--password]`，搜文件名或连文本内容（命中带片段），超大（默认单条目 2MB）/二进制/加密读不了的跳过并计数，链接条目不读内容，没找到退出码 1
+- 多哈希 + 校验清单（学 NanaZip 多哈希、PeaZip 哈希工具）：`hash 文件 --algorithm md5|sha1|sha256|sha512|blake2b|crc32`（可多文件）；`checksum-create 清单.sha256 输入...` 生成 GNU coreutils 兼容清单（sha256sum -c 可验，相对清单目录），`checksum-verify 清单` 逐个重算比对，改了/丢了逐个报告、有失败退出码 1；crc32 不许做清单
+- 分别压缩（学 PeaZip add to separate archives）：`compress-separate 输出目录 输入... [--format zip|7z|tar.gz...]`，每个文件/文件夹各一个包，重名自动 -2/-3 不覆盖，单个失败不中断、不留半截包
+- 排除过滤 + 清系统垃圾（学 PeaZip 排除规则、Keka 排除 macOS 资源叉）：`compress --exclude '*.log' --exclude 'build/'`（可重复）、`--clean-junk` 排除 .DS_Store/__MACOSX/._*/Thumbs.db/desktop.ini/__pycache__/*.pyc；zip/7z/tar/加密 zip/剪贴板压缩/分别压缩都生效，排除光了报错不留空包，不加选项行为不变
+- 界面优化：新增「分别压缩/包内搜索/查找重复文件/校验清单」入口与「压缩时排除系统垃圾」勾选框（压缩/双栏选中/剪贴板/拖拽都生效）；包内文件浏览即时过滤框（学 7-Zip/PeaZip）；包内图片上一张/下一张+左右键连续翻页（学好压）；Ctrl+F 包内搜索、Ctrl+D 查找重复文件；主窗口间距压缩防按钮变多裁底部（离屏量测需求高度 930 < 窗口 960）
+- 承诺不变：永远无广告、无捆绑、无弹窗
+
+## v5.3.0 · 2026-12-22
+- 文件管理器式双栏浏览（学 7-Zip/PeaZip/NanaZip 双栏与 PeaZip 即时过滤）：`browse 目录 [--hidden/--filter/--sort]` 列本地文件（文件夹优先、压缩包标记、大小/时间）；`extract-selected 包 输出目录 条目...` 只解压选中条目（选文件夹带其下全部，穿越/链接拒绝，zip/tar 流式）；界面「文件管理器（双栏）」左栏多选压缩、双击进文件夹/打开压缩包，右栏多选提取
+- 剪贴板粘贴压缩（学 WinRAR 粘贴文件）：`clipboard-compress 输出.zip` 把文件管理器复制的文件列表直接压缩，`clipboard-list` 先看解析结果；Windows 读 CF_HDROP、Linux 读 text/uri-list（wl-paste/xclip/xsel）、macOS 读 pbpaste，解析认路径行/引号/file:// URI/GNOME 格式/JSON；`--list-file/--stdin` 可模拟剪贴板（脚本/无桌面）；不存在路径跳过并报告，全不存在报错不留空包；界面「粘贴剪贴板压缩」+ 主窗口 Ctrl+V。只粘贴当前文件列表，不做剪贴板历史记录
+- 压缩包注释/笔记（学 Bandizip/PeaZip/WinRAR）：`comment 包.zip [--set 文本/--set-file/--clear/--entry 包内文件]` 读写 ZIP 包注释与条目注释，`compress --comment` 压缩时直接写，`info` 显示注释；上限 65535 字节超长报错不截断，非 zip 写注释明确报错（读支持 rar）；包内增删文件不再丢注释；界面「压缩包注释/笔记」编辑窗口带字节计数
+- 压缩密码箱 + 强密码（学 Bandizip Pro/PeaZip 密码管理，只管压缩包密码）：`password-gen` 生成强随机密码；`vault-add/list/get/remove` 把压缩包密码加密存入 `~/.xiaogou-zip-vault.json`（PBKDF2-HMAC-SHA256 60 万次 + HMAC 流加密 + 完整性校验，主密码/明文不落盘，文件权限 0600，主密码丢了无法找回）；界面新增「密码工具」分组（生成强密码可复制/填入密码框、密码箱存取填回密码框）
+- 评估后不加：截图录屏、桌面宠物与压缩无关不硬塞；通用笔记/剪贴板历史只做契合变体（包注释、粘贴文件列表）
+- 界面优化：分组入口更清晰（新增密码工具组，奇数按钮横跨两列），状态栏醒目，深浅色对新窗口（文件管理器/注释/密码箱）一致生效
+- 承诺不变：永远无广告、无捆绑、无弹窗
+
 ## v5.2.0 · 2026-12-22
 - 包内图片预览（学 HoneyView 不解压看包内图、Bandizip 包内预览）：`images 包.zip` 不解压列出包内图片的格式/尺寸/大小（zip/tar/7z/rar/iso/单文件包都支持），`--extract-dir 目录` 把包内图片全部提取出来（平铺、同名自动加 -2/-3、不覆盖已有文件、单张失败不中断）；尺寸识别用标准库解析 PNG/GIF/JPEG/BMP/WebP/TIFF 文件头，没装 Pillow 也能列，加密/损坏读不到头的图片尺寸显示未知不崩溃
 - 批量图片格式转换/压缩（学 HoneyView 批量转换+缩放、ImageGlass 缩放/压缩）：`image-convert 输出目录 图片或文件夹 --format webp --quality 85 --max-width 1920`，jpg/png/webp/bmp/gif/tiff 互转，文件夹递归收集，质量/最大宽高（只缩小不放大）/缩放百分比可调；透明图转 jpg 自动白底合成，按 EXIF 方向摆正且输出不带 EXIF/GPS，动图取第一帧并注明；单张失败不中断、绝不覆盖原图、失败不留半截文件；`image-info 图片` 看本地图片格式/尺寸/模式/帧数。转换需要可选依赖 Pillow（已加入 requirements.txt、pyproject full、build.py 打包收集和 GitHub Actions 安装列表），没装时明确提示 `pip install Pillow`

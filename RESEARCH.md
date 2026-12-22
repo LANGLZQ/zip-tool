@@ -76,3 +76,28 @@
 - 格式层：标准库打底，pyzipper/py7zr 作为可选插件，缺了就明确提示，不假装支持
 - 界面层：先桌面拖拽界面，后考虑网页版；界面只调用核心层
 - 安全层：所有解压先过安全检查，统一限额和路径校验
+
+## v5.3 调研（2026-12-22）：推荐小软件功能契合评估
+
+来源（网络 + GitHub）：
+- Bandizip：包内浏览/选中解压、ZIP/RAR 注释、Pro 版密码管理器与修复；命令行有 -cmt 写 ZIP 注释。免费版带广告横幅——只学功能，绝不学广告。https://alternativeto.net/software/bandizip/about/ 、https://es.bandisoft.com/bandizip.mac/help/parameter/
+- 7-Zip：文件管理器双栏、把压缩包当文件夹浏览、注释、收藏/历史。https://www.softpedia.com/reviews/windows/7-Zip-Review-455548.shtml 、https://howtogeek.com/1436/stupid-geek-tricks-using-7-zip-as-a-blazing-fast-file-browser/
+- PeaZip（GitHub 开源）：文件管理器（书签/搜索/即时过滤）、编辑注释、加密密码管理器、包内搜索。https://github.com/peazip/PeaZip
+- NanaZip（GitHub 开源，7-Zip fork）：内置文件管理器、深色模式、智能解压、右键菜单。https://github.com/M2Team/NanaZip
+- WinRAR：剪贴板复制/粘贴文件进压缩包、压缩包注释、默认密码。https://www.getwinrar.com/blog/winrar-keyboard-shortcuts-tips
+- Python zipfile：ZipFile.comment / ZipInfo.comment，注释上限 65535 字节。https://docs.python.org/release/3.12.8/library/archiving.html
+
+契合结论：文件管理器→双栏浏览+选中压缩/解压（加）；剪贴板历史→只做粘贴文件列表压缩，不记录历史（加变体）；笔记→压缩包注释/条目注释（加变体）；密码箱→只管压缩包密码的加密密码箱+强密码生成（加变体）；截图录屏、桌面宠物与压缩无关（不加）。
+
+## v5.4 调研（2026-12-22）：逐家抽优点
+
+来源（网络 + GitHub）：
+- 7-Zip：高压缩率、AES-256、右键菜单、双栏文件管理、哈希。抽：即时过滤体验（包内浏览过滤框）；引擎/格式已有。https://howtozipafile.com/best-zip-software/ 、https://www.softreco.com/compare/best-file-compression-tools/
+- NanaZip（GitHub，7-Zip fork）：Windows 11 右键菜单、深色模式、Smart Extraction、更多编解码（Zstd/Brotli/LZ4）与更多哈希算法、Mark-of-the-Web。抽：多哈希（md5/sha1/sha512/blake2b/crc32）；深色/智能解压/Brotli 已有。https://github.com/M2Team/NanaZip
+- PeaZip（GitHub 开源）：200+ 格式、转换、包内搜索、分别压缩、排除过滤、重复文件查找、哈希/校验、密码管理器、GUI 导出命令行。抽：重复文件查找、包内搜索、分别压缩、排除过滤、校验清单；转换/密码箱已有。https://github.com/peazip/PeaZip 、https://peazip.github.io/duplicates-hash-checksum.html
+- Bandizip：多核速度、清爽界面、包内预览、自动/智能解压、编码自动识别、Pro 修复与密码管理。抽：分组清爽界面延续；预览/修复/密码箱/GBK 修复已有。免费版广告横幅绝不学。https://www.bandizips.com/blog/399.html
+- WinRAR：RAR 创建、恢复记录、注释、剪贴板粘贴、默认密码。抽：恢复/注释思路已有（ZIP 抢救+注释）；RAR 创建受专有许可限制不做。https://howtozipafile.com/best-zip-software/
+- Keka：Mac 原生拖拽、AES-256、分卷、排除 .DS_Store/资源叉。抽：--clean-junk 排除系统垃圾；拖拽/分卷已有。https://macnative.io/apps/keka 、https://compresto.app/blog/keka-vs-the-unarchiver
+- 好压（2345）：包内连续看图、包内文件查找、修复、MD5 校验、批量工具。抽：包内搜索（文件名+内容）、包内图片上一张/下一张连续翻页；修复/校验已有并加强。主界面广告绝不学。https://www.bulexiu.com/ys/3237.html
+
+落地结论：本轮真做重复文件查找、包内搜索、多哈希+校验清单、分别压缩、排除/清垃圾五项核心 + 界面四入口/过滤框/连续看图/快捷键；不做 RAR 创建（许可）、不学任何广告捆绑弹窗。

@@ -123,3 +123,60 @@ python3 zip_tool.py image-convert 输出目录 a.png b.jpg --format jpg --scale 
 - `image-convert` 支持 jpg/png/webp/bmp/gif/tiff 互转（别名 `img-convert`），文件夹递归收集图片；`--quality 1-100` 主要影响 jpg/webp，webp 质量 100 为无损；`--max-width/--max-height` 只缩小不放大；透明图转 jpg 自动白底；按 EXIF 方向摆正、输出不带 EXIF/GPS；动图只转第一帧并注明；单张失败不中断其余，绝不覆盖原图
 - 图片转换需要可选依赖 Pillow：`pip install Pillow`（或 `pip install -r requirements.txt`）；没装时会明确提示，不崩溃
 - 图形界面按钮分组排布（压缩与解压 / 查看与修复 / 图片工具 / 其他），新增 ZIP 修复抢救、批量解压、包内图片预览（缩略看图、提取选中/全部）、批量图片转换/压缩入口；状态栏醒目显示进度，拖多个压缩包进来直接批量解压
+
+## v5.3 新功能
+
+评估「推荐小软件」功能（截图录屏、文件管理器、笔记、剪贴板历史、密码箱、桌面宠物）后，只加与压缩真正契合的：文件管理器式浏览、剪贴板粘贴压缩、压缩包注释/笔记、压缩密码箱。学 7-Zip/PeaZip/NanaZip 的双栏文件浏览与即时过滤、WinRAR 的剪贴板粘贴文件与压缩包注释、Bandizip/PeaZip 的注释编辑、Bandizip Pro/PeaZip 的密码管理（只学功能，不学广告/捆绑；Bandizip 免费版的广告横幅绝不学）。
+
+```bash
+python3 zip_tool.py browse 目录                    # 文件管理器式浏览（--hidden/--filter/--sort size|time）
+python3 zip_tool.py extract-selected 包.zip 输出目录 包内文件.txt 文件夹  # 只解压选中的条目
+python3 zip_tool.py clipboard-list                 # 看剪贴板文件列表解析出哪些路径
+python3 zip_tool.py clipboard-compress 输出.zip    # 先在文件管理器复制文件，再粘贴压缩
+python3 zip_tool.py clipboard-compress 输出.zip --list-file 列表.txt  # 模拟剪贴板（脚本/无桌面）
+printf '/path/a.txt\n' | python3 zip_tool.py clipboard-compress 输出.zip --stdin
+python3 zip_tool.py comment 包.zip                 # 读压缩包注释/笔记
+python3 zip_tool.py comment 包.zip --set "2026 备份，密码在密码箱"   # 写注释
+python3 zip_tool.py comment 包.zip --entry 说明.txt --set "重要"     # 包内文件注释
+python3 zip_tool.py comment 包.zip --clear         # 清除注释
+python3 zip_tool.py compress 输出.zip 文件 --comment "压缩时直接写注释"
+python3 zip_tool.py password-gen --length 20       # 生成强随机密码
+python3 zip_tool.py vault-add 工作备份包            # 把压缩包密码存进加密密码箱（隐藏输入）
+python3 zip_tool.py vault-list                     # 列名称（不显示密码）
+python3 zip_tool.py vault-get 工作备份包            # 取出密码
+python3 zip_tool.py vault-remove 工作备份包
+```
+
+- 图形界面新增「文件管理器（双栏）」（左栏本地文件多选压缩、双击进文件夹/打开压缩包，右栏包内条目多选提取，带过滤框）、「粘贴剪贴板压缩」（主窗口也可按 Ctrl+V）、「压缩包注释/笔记」、「生成强密码」、「压缩密码箱」；按钮分组新增「密码工具」
+- 剪贴板读取：Windows 读资源管理器复制文件的 CF_HDROP；Linux 读 text/uri-list（需 wl-paste/xclip/xsel 之一）；macOS 读 pbpaste。解析认每行路径、引号路径、file:// URI、GNOME 复制格式、JSON 数组；不存在的路径跳过并报告，全不存在时报错不留空包。注意：这是「粘贴文件列表压缩」，不是剪贴板历史记录（不记录、不保存你的剪贴板内容）
+- 注释只支持 .zip 写入（ZIP 标准注释字段，上限 65535 字节，超长明确报错不截断；读也支持 .rar）。tar/7z 等没有标准注释字段，给它们写注释会明确报错，不静默丢弃。包内增删文件时注释不再丢失
+- 选中解压：选文件夹连同其下文件一起解；路径穿越/链接条目拒绝。zip/tar 流式写盘，7z/rar/iso/单文件格式经内存读取，大条目请整包解压
+- 压缩密码箱只管压缩包密码（不是通用密码管理器）：PBKDF2-HMAC-SHA256（60 万次）派生密钥 + HMAC 流加密 + 完整性校验，主密码不对或文件被改都会拒绝打开；默认文件 `~/.xiaogou-zip-vault.json`，权限尽量设为仅本人可读写。主密码不落盘、丢了无法找回（没有后门），请记牢并备份密码箱文件
+- 没加的及理由：截图录屏、桌面宠物与压缩无关，硬塞只会臃肿，不做；通用笔记/剪贴板历史属于其他小软件，压缩工具只做契合变体（包注释、粘贴文件列表压缩）
+
+## v5.4 新功能
+
+全面加强一轮：逐家学同类优点（只学功能，绝不学广告/捆绑/弹窗）——
+PeaZip 的重复文件查找、包内搜索、分别压缩、排除过滤；NanaZip 的多哈希；
+Keka 的排除 macOS 系统垃圾；好压的包内文件查找与包内连续看图；
+7-Zip 的即时过滤；Bandizip 的清爽分组；WinRAR 的恢复/注释思路（已有修复与注释，本轮不重复）。
+
+```bash
+python3 zip_tool.py duplicates 资料文件夹              # 查找重复文件（只报告，绝不自动删除）
+python3 zip_tool.py duplicates 目录 --min-size 1048576 --algorithm sha512
+python3 zip_tool.py search 包.zip 关键词               # 包内搜文件名
+python3 zip_tool.py search 包.zip 关键词 --content     # 连文本内容一起搜（带命中片段）
+python3 zip_tool.py search 包.zip '报告.*\.txt' --regex
+python3 zip_tool.py hash 文件 --algorithm md5         # 多哈希：md5/sha1/sha256/sha512/blake2b/crc32
+python3 zip_tool.py checksum-create 清单.sha256 文件夹 # 生成校验清单（sha256sum -c 也能验）
+python3 zip_tool.py checksum-verify 清单.sha256       # 验证：改了/丢了逐个报告
+python3 zip_tool.py compress-separate 输出目录 a.txt b.png 文件夹  # 每个各压一个包
+python3 zip_tool.py compress 包.zip 文件夹 --clean-junk --exclude '*.log' --exclude 'build/'
+```
+
+- `duplicates` 先按大小分组、只对同大小文件算哈希（快）；符号链接跳过，硬链接/重复传入不算重复；报告每组几份、每份多大、只留一份可省多少。**只报告不删除**，删哪份主人决定
+- `search` 默认搜文件名，`--content` 连内容搜：单条目默认上限 2MB，超大/二进制/加密读不了的跳过并计数报告，不崩溃；没找到退出码为 1（像 grep）。链接条目不读内容（防逃逸）
+- `checksum-create` 用 GNU coreutils 兼容格式（`哈希 *相对路径`），相对清单所在目录；本工具验证时也按清单目录找文件（比 sha256sum 按当前目录更省心）；目录递归、清单本身不算进去、空目录报错不写空清单；crc32 太弱不许做清单
+- `compress-separate` 支持 zip/7z/tar/tar.gz 等打包格式，重名自动加 -2/-3 不覆盖旧包，单个失败不中断其余、失败不留半截包，有失败退出码为 1
+- `--clean-junk` 排除 `.DS_Store`/`__MACOSX`/`._*`/`Thumbs.db`/`desktop.ini`/`__pycache__`/`*.pyc` 等系统垃圾（发给 Windows 同事不再一堆无用文件）；`--exclude` 可重复，认 `*.log`、`build/`、`docs/*.tmp` 写法。zip/7z/tar/加密 zip/剪贴板压缩/分别压缩都生效；排除光了明确报错、不留空包；不加选项行为和以前完全一样，不偷偷删文件
+- 图形界面新增「分别压缩」「包内搜索」「查找重复文件」「校验清单」按钮和「压缩时排除系统垃圾」勾选框；包内文件浏览加即时过滤框（学 7-Zip/PeaZip）；包内图片预览加「上一张/下一张」和左右方向键连续翻页（学好压）；快捷键 Ctrl+F 包内搜索、Ctrl+D 查找重复文件（Ctrl+V 粘贴压缩不变）；主窗口间距压缩，按钮变多也不裁底部
