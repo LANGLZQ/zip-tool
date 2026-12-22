@@ -19,17 +19,32 @@
     python3 zip_tool.py batch-extract 输出目录 包1.zip 包2.tar.gz
     python3 zip_tool.py images 包.zip            # 不解压列出包内图片及尺寸
     python3 zip_tool.py image-convert 输出目录 图1.png --format webp --quality 85
+    python3 zip_tool.py browse 目录                # 文件管理器式浏览
+    python3 zip_tool.py clipboard-compress 输出.zip  # 粘贴剪贴板里的文件列表压缩
+    python3 zip_tool.py comment 包.zip --set "备注"  # 压缩包注释/笔记
+    python3 zip_tool.py duplicates 目录           # 查找重复文件（学 PeaZip）
+    python3 zip_tool.py search 包.zip 关键词 --content  # 包内搜索（学 PeaZip/好压）
+    python3 zip_tool.py checksum-create 清单.sha256 文件夹  # 校验清单
+    python3 zip_tool.py compress-separate 输出目录 文件1 文件2  # 分别压缩
 """
 
 from __future__ import annotations
 
+import base64
+import fnmatch
 import bz2
 import gzip
 import hashlib
+import hmac
+import json
 import lzma
 import os
 import re
+import secrets
 import shutil
+import string
+import subprocess
+import sys
 import stat
 import struct
 import tempfile
@@ -41,8 +56,9 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
-VERSION = "5.2.0"
+VERSION = "5.4.0"
 # 解压安全上限：防压缩炸弹把磁盘写满
 MAX_EXTRACT_BYTES = 20 * 1024**3
 MAX_EXTRACT_FILES = 100_000
@@ -228,13 +244,66 @@ def _open_single_write(path: Path, level: int):
     raise ValueError(f"不是单文件压缩格式：{path}")
 
 
-def _collect_files(inputs: list[Path]) -> list[tuple[Path, Path]]:
+# 系统垃圾文件（学 Keka 排除 macOS 资源叉/.DS_Store）：跨平台发包时
+# 这些只会让接收方看到一堆无用文件，--clean-junk 时一律不进包。
+JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini", ".spotlight-v100",
+              ".trashes", ".fseventsd", "$recycle.bin",
+              "system volume information", "__macosx", "__pycache__"}
+JUNK_SUFFIXES = (".pyc", ".pyo")
+
+
+def _is_junk_arcname(arcname: str) -> bool:
+    parts = [part for part in arcname.replace("\\", "/").split("/") if part]
+    for part in parts:
+        low = part.lower()
+        if low in JUNK_NAMES or low.startswith("._"):
+            return True
+    return bool(parts) and parts[-1].lower().endswith(JUNK_SUFFIXES)
+
+
+def _matches_exclude(arcname: str, patterns: list[str]) -> bool:
+    """排除规则匹配（学 PeaZip 排除过滤）：支持 *.log、文件夹名、
+    docs/*.tmp、build/ 这类写法；不带斜杠的规则匹配任意一层名字。"""
+    name = arcname.replace("\\", "/").strip("/")
+    parts = name.split("/")
+    for raw in patterns:
+        pattern = raw.replace("\\", "/").strip()
+        if not pattern:
+            continue
+        if pattern.endswith("/"):
+            prefix = pattern.rstrip("/")
+            if name == prefix or name.startswith(prefix + "/") or \
+                    any(part == prefix for part in parts):
+                return True
+            continue
+        if fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(parts[-1], pattern):
+            return True
+        if "/" not in pattern and any(
+                fnmatch.fnmatch(part, pattern) for part in parts):
+            return True
+        # docs/*.tmp 也应排除 docs/sub/x.tmp 吗？不：通配语义保持直白，
+        # 想排除整棵子树写 docs/，想按扩展名写 *.tmp。
+    return False
+
+
+def _should_exclude(arcname: str, exclude: list[str] | None,
+                    clean_junk: bool) -> bool:
+    return ((clean_junk and _is_junk_arcname(arcname))
+            or _matches_exclude(arcname, exclude or []))
+
+
+def _collect_files(inputs: list[Path], exclude: list[str] | None = None,
+                   clean_junk: bool = False) -> list[tuple[Path, Path]]:
     files: list[tuple[Path, Path]] = []
     for item in inputs:
         if item.is_dir():
-            files += [(f, Path(item.name) / f.relative_to(item))
-                      for f in sorted(item.rglob("*")) if f.is_file()]
-        else:
+            for f in sorted(item.rglob("*")):
+                if not f.is_file():
+                    continue
+                arcname = Path(item.name) / f.relative_to(item)
+                if not _should_exclude(str(arcname), exclude, clean_junk):
+                    files.append((f, arcname))
+        elif not _should_exclude(item.name, exclude, clean_junk):
             files.append((item, Path(item.name)))
     return files
 
@@ -292,8 +361,19 @@ def _write_zip_parallel(output: Path, files, level: int, workers: int,
 
 
 def compress(output: Path, inputs: list[Path], level: int = 9, password: str | None = None,
-             progress=None, cancel_event=None, workers: int | None = None) -> Path:
-    """把文件/文件夹压缩到 output，自动按后缀选格式。"""
+             progress=None, cancel_event=None, workers: int | None = None,
+             comment: str | None = None, exclude: list[str] | None = None,
+             clean_junk: bool = False) -> Path:
+    """把文件/文件夹压缩到 output，自动按后缀选格式。
+
+    comment 是压缩包注释/笔记（学 Bandizip/WinRAR），目前只有 .zip
+    格式有标准注释字段；给其他格式传 comment 会明确报错，不静默丢弃。
+    exclude 是排除规则列表（如 ["*.log", "build/"]，学 PeaZip 过滤）；
+    clean_junk 排除 .DS_Store/__MACOSX/Thumbs.db 等系统垃圾（学 Keka）。
+    过滤后一个文件都不剩时明确报错，不生成误导性的空包。
+    """
+    if comment is not None and not _is_zip(output):
+        raise ValueError("压缩包注释目前只支持 .zip（其他格式没有标准注释字段）")
     if not inputs:
         raise ValueError("至少要给一个要压缩的文件或文件夹")
     for item in inputs:
@@ -306,32 +386,44 @@ def compress(output: Path, inputs: list[Path], level: int = 9, password: str | N
             raise ValueError("gzip/bzip2/xz/zstd/brotli 不支持密码加密，请用 .zip 或 .7z")
         if len(inputs) != 1 or inputs[0].is_dir():
             raise ValueError("gzip/bzip2/xz/zstd/brotli 只能压缩单个文件；多个文件请先打包成 .tar 再压缩，或用 .zip")
+        if _should_exclude(inputs[0].name, exclude, clean_junk):
+            raise ValueError("这个文件被排除规则/系统垃圾过滤排除了，没有可压缩的内容")
         _check_cancel(cancel_event)
         with inputs[0].open("rb") as src, _open_single_write(output, level) as dst:
             shutil.copyfileobj(src, dst, 1024 * 1024)
         _report(progress, 1, 1, inputs[0].name)
     elif _is_7z(output):
         py7zr = _require("py7zr", "py7zr")
+        filtered = _collect_files(inputs, exclude, clean_junk) \
+            if (exclude or clean_junk) else None
+        if filtered is not None and not filtered:
+            raise ValueError("排除后没有可压缩的文件（检查 --exclude/--clean-junk）")
         with py7zr.SevenZipFile(output, "w", password=password) as archive:
-            for item in inputs:
-                archive.writeall(item, arcname=item.name)
+            if filtered is not None:
+                for file, arcname in filtered:
+                    _check_cancel(cancel_event)
+                    archive.write(file, arcname=str(arcname))
+            else:
+                for item in inputs:
+                    archive.writeall(item, arcname=item.name)
     elif _is_zip(output) and password:
         pyzipper = _require("pyzipper", "pyzipper")
+        files = _collect_files(inputs, exclude, clean_junk)
+        if (exclude or clean_junk) and not files:
+            raise ValueError("排除后没有可压缩的文件（检查 --exclude/--clean-junk）")
         with pyzipper.AESZipFile(
             output, "w", compression=pyzipper.ZIP_DEFLATED,
             encryption=pyzipper.WZ_AES,
         ) as zf:
             zf.setpassword(password.encode())
-            for item in inputs:
-                if item.is_dir():
-                    for file in sorted(item.rglob("*")):
-                        if file.is_file():
-                            zf.write(file, arcname=Path(item.name) / file.relative_to(item))
-                else:
-                    zf.write(item, arcname=item.name)
+            for file, arcname in files:
+                _check_cancel(cancel_event)
+                zf.write(file, arcname=arcname)
     elif _is_zip(output):
         level = max(0, min(9, level))
-        files = _collect_files(inputs)
+        files = _collect_files(inputs, exclude, clean_junk)
+        if (exclude or clean_junk) and not files:
+            raise ValueError("排除后没有可压缩的文件（检查 --exclude/--clean-junk）")
         if workers is None:
             workers = min(8, os.cpu_count() or 1)
         # 并行路径把文件读进内存，超大文件走串行流式更稳
@@ -360,11 +452,22 @@ def compress(output: Path, inputs: list[Path], level: int = 9, password: str | N
             mode = "w:bz2"
         elif output.name.lower().endswith(".tar.xz"):
             mode = "w:xz"
+        filtered = _collect_files(inputs, exclude, clean_junk) \
+            if (exclude or clean_junk) else None
+        if filtered is not None and not filtered:
+            raise ValueError("排除后没有可压缩的文件（检查 --exclude/--clean-junk）")
         with tarfile.open(output, mode) as tf:
-            for item in inputs:
-                tf.add(item, arcname=item.name)
+            if filtered is not None:
+                for file, arcname in filtered:
+                    _check_cancel(cancel_event)
+                    tf.add(file, arcname=str(arcname))
+            else:
+                for item in inputs:
+                    tf.add(item, arcname=item.name)
     else:
         raise ValueError("输出文件后缀必须是 .zip、.7z、.tar、.tar.gz、.tgz、.gz、.bz2、.xz、.zst 或 .br")
+    if comment is not None:
+        set_archive_comment(output, comment)
     return output
 
 
@@ -624,13 +727,7 @@ def test_archive(archive: Path) -> bool:
 
 
 def sha256_file(path: Path) -> str:
-    if not path.exists():
-        raise FileNotFoundError(f"找不到文件：{path}")
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return hash_file(path, "sha256")
 
 
 def _archive_stem(archive: Path) -> str:
@@ -1300,7 +1397,8 @@ def convert_archive(source: Path, output: Path, password: str | None = None,
     return output
 
 
-def _rewrite_zip(archive: Path, add_files, remove_names: set[str]) -> Path:
+def _rewrite_zip(archive: Path, add_files, remove_names: set[str],
+                 entry_comments: dict[str, str] | None = None) -> Path:
     """重写 zip 实现包内增删；同名条目以新文件为准。"""
     if not _is_zip(archive):
         raise ValueError("包内编辑目前只支持 .zip")
@@ -1315,6 +1413,7 @@ def _rewrite_zip(archive: Path, add_files, remove_names: set[str]) -> Path:
     try:
         with zipfile.ZipFile(archive) as src, \
                 zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+            dst.comment = src.comment  # 包注释别在包内编辑时丢掉
             for info in src.infolist():
                 name = decode_zip_name(info)
                 if name in remove_names:
@@ -1324,10 +1423,18 @@ def _rewrite_zip(archive: Path, add_files, remove_names: set[str]) -> Path:
                     continue  # 下面用新文件写入
                 if info.flag_bits & 0x1:
                     raise ValueError("加密的 zip 不能直接编辑，请先解压重新压缩")
-                if info.is_dir():
-                    dst.writestr(name.rstrip("/") + "/", b"")
+                # 保留条目注释/时间/权限：重写包内文件不该把笔记抹掉
+                new_info = zipfile.ZipInfo(
+                    name.rstrip("/") + "/" if info.is_dir() else name,
+                    date_time=info.date_time)
+                new_info.compress_type = zipfile.ZIP_DEFLATED
+                new_info.external_attr = info.external_attr
+                new_info.create_system = info.create_system
+                if entry_comments is not None and name in entry_comments:
+                    new_info.comment = _encode_comment(entry_comments[name])
                 else:
-                    dst.writestr(name, src.read(info))
+                    new_info.comment = info.comment
+                dst.writestr(new_info, b"" if info.is_dir() else src.read(info))
             for name, file in add_map.items():
                 dst.write(file, arcname=name)
         if remove_names and removed == 0:
@@ -1582,3 +1689,949 @@ def batch_extract(archives: list[Path], output_dir: Path,
             results.append(BatchResult(
                 archive, False, None, str(exc) or exc.__class__.__name__))
     return results
+
+
+# ---------------------------------------------------------------- v5.3
+# 学 7-Zip/PeaZip/NanaZip 的文件管理器式浏览、WinRAR 的剪贴板粘贴文件、
+# Bandizip/PeaZip/WinRAR 的压缩包注释、Bandizip Pro/PeaZip 的压缩密码
+# 管理。截图录屏、桌面宠物与压缩无关，不硬塞（见 README v5.3 说明）。
+
+ARCHIVE_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip",
+                    ".tar", ".7z", ".gz", ".bz2", ".xz", ".zst", ".zstd",
+                    ".br", ".rar", ".iso")
+ZIP_COMMENT_LIMIT = 65535  # ZIP 注释字段是 16 位长度，超了必须报错不能截断
+
+
+def is_archive_path(path: Path) -> bool:
+    """按后缀判断是不是本工具认得的压缩包（文件管理器里标记/双击打开用）。"""
+    return path.name.lower().endswith(ARCHIVE_SUFFIXES)
+
+
+def format_size(size: int | None) -> str:
+    """人话文件大小：123 B / 4.5 KB / 2.0 MB。"""
+    if size is None:
+        return "-"
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"
+
+
+@dataclass
+class FileEntry:
+    """文件管理器里的一行：本地文件或文件夹。"""
+
+    name: str
+    path: Path
+    is_dir: bool
+    size: int | None = None       # 文件夹为 None（不递归统计，免得卡）
+    modified: float = 0.0
+    is_archive: bool = False
+    is_link: bool = False
+
+    def describe(self) -> str:
+        icon = "📁" if self.is_dir else ("🗜️" if self.is_archive else "📄")
+        stamp = (time.strftime("%Y-%m-%d %H:%M", time.localtime(self.modified))
+                 if self.modified else "-")
+        return f"{icon} {self.name}  {format_size(self.size)}  {stamp}"
+
+
+def browse_directory(directory: Path, show_hidden: bool = False,
+                     filter_text: str = "", sort: str = "name"
+                     ) -> list[FileEntry]:
+    """文件管理器式浏览一个目录（学 7-Zip/PeaZip 双栏、即时过滤）。
+
+    文件夹排前面；sort 可选 name/size/time。filter_text 是名字子串过滤
+    （不分大小写）。读不到属性的条目不崩溃，大小/时间显示未知。
+    """
+    if not directory.exists():
+        raise FileNotFoundError(f"找不到目录：{directory}")
+    if not directory.is_dir():
+        raise ValueError(f"这不是目录：{directory}（看压缩包内容请用 list/info）")
+    if sort not in ("name", "size", "time"):
+        raise ValueError("sort 只能是 name、size 或 time")
+    entries: list[FileEntry] = []
+    for child in directory.iterdir():
+        if not show_hidden and child.name.startswith("."):
+            continue
+        if filter_text and filter_text.lower() not in child.name.lower():
+            continue
+        try:
+            stat_result = child.stat()
+            modified = stat_result.st_mtime
+            is_dir = child.is_dir()
+            size = None if is_dir else stat_result.st_size
+        except OSError:
+            is_dir, size, modified = False, None, 0.0
+        entries.append(FileEntry(
+            child.name, child, is_dir, size, modified,
+            is_archive_path(child) and not is_dir, child.is_symlink()))
+    if sort == "size":
+        entries.sort(key=lambda e: (not e.is_dir, -(e.size or 0),
+                                    e.name.lower()))
+    elif sort == "time":
+        entries.sort(key=lambda e: (not e.is_dir, -e.modified,
+                                    e.name.lower()))
+    else:
+        entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+    return entries
+
+
+def extract_selected(archive: Path, names: list[str], output_dir: Path,
+                     password: str | None = None, progress=None,
+                     cancel_event=None) -> list[Path]:
+    """只解压包里选中的条目（学 Bandizip 选中解压、7-Zip 双栏复制）。
+
+    选中文件夹条目会连同其下所有文件一起解。路径穿越/链接条目一律
+    拒绝；名字不存在明确报错。zip/tar 流式写盘，其余格式经
+    read_archive_entry 读取（大条目会进内存，已在 README 注明）。
+    """
+    if not names:
+        raise ValueError("至少要选一个要解压的包内条目")
+    entries = inspect_archive(archive)
+    by_name = {e.name.replace("\\", "/").strip("/"): e for e in entries}
+    wanted: dict[str, ArchiveEntry] = {}
+    for raw in names:
+        clean = raw.replace("\\", "/").strip("/")
+        if clean in by_name:
+            wanted[clean] = by_name[clean]
+            if by_name[clean].is_dir:  # 选文件夹 = 选它下面全部
+                for key, entry in by_name.items():
+                    if key.startswith(clean + "/"):
+                        wanted[key] = entry
+        else:  # 也允许直接给文件夹前缀（包里可能没有目录条目）
+            children = {k: v for k, v in by_name.items()
+                        if k.startswith(clean + "/")}
+            if not children:
+                raise ValueError(f"包里没有这个条目：{raw}")
+            wanted.update(children)
+    selected = [wanted[k] for k in sorted(wanted)]
+    for entry in selected:
+        if entry.is_link:
+            raise ValueError(f"不安全的链接，已拒绝解压：{entry.name}")
+        _safe_target(output_dir, entry.name)
+    if sum(e.size for e in selected) > MAX_EXTRACT_BYTES:
+        raise ValueError("选中条目解压后总大小超过安全上限，已拒绝")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    files = [e for e in selected if not e.is_dir]
+    for entry in selected:
+        if entry.is_dir:
+            _safe_target(output_dir, entry.name).mkdir(
+                parents=True, exist_ok=True)
+    if _is_zip(archive):
+        with _zip_opener()(archive) as zf:
+            infos = {decode_zip_name(i).replace("\\", "/").strip("/"): i
+                     for i in zf.infolist()}
+            for index, entry in enumerate(files, 1):
+                _check_cancel(cancel_event)
+                key = entry.name.replace("\\", "/").strip("/")
+                target = _safe_target(output_dir, entry.name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(infos[key],
+                             pwd=password.encode() if password else None
+                             ) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                written.append(target)
+                _report(progress, index, len(files), entry.name)
+    elif _is_tar(archive):
+        with tarfile.open(archive) as tf:
+            members = {m.name.strip("/").removeprefix("./"): m
+                       for m in tf.getmembers()}
+            for index, entry in enumerate(files, 1):
+                _check_cancel(cancel_event)
+                key = entry.name.replace("\\", "/").strip("/")
+                member = members.get(key)
+                handle = tf.extractfile(member) if member else None
+                if handle is None:
+                    raise ValueError(f"包里没有这个文件：{entry.name}")
+                target = _safe_target(output_dir, entry.name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with handle, target.open("wb") as dst:
+                    shutil.copyfileobj(handle, dst, 1024 * 1024)
+                written.append(target)
+                _report(progress, index, len(files), entry.name)
+    else:
+        for index, entry in enumerate(files, 1):
+            _check_cancel(cancel_event)
+            target = _safe_target(output_dir, entry.name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(read_archive_entry(
+                archive, entry.name, password=password))
+            written.append(target)
+            _report(progress, index, len(files), entry.name)
+    return written
+
+
+# ---------------- v5.4：哈希/校验清单/重复文件/包内搜索/分别压缩 ----------------
+# 学 NanaZip 多哈希、PeaZip 重复文件查找与包内搜索、好压包内文件查找；
+# 校验清单用 GNU coreutils 兼容格式（sha256sum -c 能直接验）。
+
+HASH_ALGORITHMS = ("md5", "sha1", "sha256", "sha512", "blake2b", "crc32")
+_HASH_DIGEST_LENGTHS = {32: "md5", 40: "sha1", 64: "sha256",
+                        128: "sha512", 8: "crc32"}
+
+
+def _normalize_hash_algorithm(algorithm: str) -> str:
+    algo = algorithm.lower().replace("-", "").replace("_", "")
+    aliases = {"sha2256": "sha256", "blake2": "blake2b"}
+    algo = aliases.get(algo, algo)
+    if algo not in HASH_ALGORITHMS:
+        raise ValueError(
+            f"不支持的哈希算法：{algorithm}"
+            f"（可选：{'、'.join(HASH_ALGORITHMS)}）")
+    return algo
+
+
+def hash_file(path: Path, algorithm: str = "sha256") -> str:
+    """计算文件哈希（学 NanaZip 多哈希）：md5/sha1/sha256/sha512/
+    blake2b/crc32，流式读取，大文件不进内存。"""
+    if not path.exists():
+        raise FileNotFoundError(f"找不到文件：{path}")
+    if path.is_dir():
+        raise ValueError(f"这是目录，不能算哈希：{path}（请给具体文件）")
+    algo = _normalize_hash_algorithm(algorithm)
+    if algo == "crc32":
+        crc = 0
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                crc = zlib.crc32(chunk, crc)
+        return f"{crc & 0xFFFFFFFF:08x}"
+    digest = hashlib.new(algo)
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _iter_input_files(inputs: list[Path]) -> list[Path]:
+    """展开文件/目录输入为文件列表：目录递归、跳过符号链接、防重复。"""
+    files: list[Path] = []
+    seen: set[str] = set()
+    for item in inputs:
+        if not item.exists():
+            raise FileNotFoundError(f"找不到：{item}")
+        candidates = (sorted(p for p in item.rglob("*")
+                             if p.is_file() and not p.is_symlink())
+                      if item.is_dir() else [item])
+        for candidate in candidates:
+            key = str(candidate.resolve())
+            if key not in seen:
+                seen.add(key)
+                files.append(candidate)
+    return files
+
+
+@dataclass
+class DuplicateGroup:
+    """一组内容完全相同的文件。"""
+
+    size: int
+    digest: str
+    algorithm: str
+    paths: list[Path]
+
+    @property
+    def wasted_bytes(self) -> int:
+        """只留一份能省下的空间。"""
+        return self.size * (len(self.paths) - 1)
+
+    def describe(self) -> str:
+        lines = [f"{len(self.paths)} 份相同内容，每份 {format_size(self.size)}"
+                 f"，可省 {format_size(self.wasted_bytes)}"
+                 f"（{self.algorithm} {self.digest[:16]}…）"]
+        lines += [f"  {path}" for path in self.paths]
+        return "\n".join(lines)
+
+
+def find_duplicates(inputs: list[Path], min_size: int = 1,
+                    algorithm: str = "sha256", progress=None,
+                    cancel_event=None) -> list[DuplicateGroup]:
+    """查找重复文件（学 PeaZip duplicate finder）。
+
+    先按大小分组、只对同大小文件算哈希（快）；符号链接跳过（防循环
+    与误报）；同一物理文件（硬链接/重复传入）只算一份，不算重复。
+    只报告、绝不自动删除——删哪份由主人决定。结果按可省空间降序。
+    """
+    if min_size < 0:
+        raise ValueError("min_size 不能为负数")
+    algo = _normalize_hash_algorithm(algorithm)
+    by_size: dict[int, list[Path]] = {}
+    seen_inodes: set[tuple[int, int]] = set()
+    for path in _iter_input_files(inputs):
+        _check_cancel(cancel_event)
+        try:
+            stat_result = path.stat()
+        except OSError:
+            continue
+        inode_key = (stat_result.st_dev, stat_result.st_ino)
+        if inode_key in seen_inodes:
+            continue
+        seen_inodes.add(inode_key)
+        if stat_result.st_size >= min_size:
+            by_size.setdefault(stat_result.st_size, []).append(path)
+    groups: list[DuplicateGroup] = []
+    candidates = [p for paths in by_size.values() if len(paths) > 1
+                  for p in paths]
+    by_digest: dict[tuple[int, str], list[Path]] = {}
+    for index, path in enumerate(candidates, 1):
+        _check_cancel(cancel_event)
+        try:
+            digest = hash_file(path, algo)
+        except OSError:
+            continue  # 读不了的文件跳过，不中断整场查找
+        by_digest.setdefault((path.stat().st_size, digest), []).append(path)
+        _report(progress, index, len(candidates), str(path))
+    for (size, digest), paths in by_digest.items():
+        if len(paths) > 1:
+            groups.append(DuplicateGroup(
+                size, digest, algo, sorted(paths, key=str)))
+    groups.sort(key=lambda g: (-g.wasted_bytes, str(g.paths[0])))
+    return groups
+
+
+@dataclass
+class ChecksumEntry:
+    """校验清单里的一行 / 一次校验结果。"""
+
+    path: Path
+    digest: str
+    status: str = "ok"          # ok / missing / mismatch / error
+    actual: str = ""
+
+    def describe(self) -> str:
+        if self.status == "ok":
+            return f"✅ {self.path}"
+        if self.status == "missing":
+            return f"❌ {self.path}（文件不存在）"
+        if self.status == "mismatch":
+            return (f"❌ {self.path}（内容已变化：清单 {self.digest[:16]}…"
+                    f" ≠ 实际 {self.actual[:16]}…）")
+        return f"❌ {self.path}（{self.actual or '读取失败'}）"
+
+
+def _escape_manifest_name(name: str) -> str:
+    # GNU coreutils 规则：含反斜杠/换行的文件名整行加 \ 前缀并转义
+    if "\\" in name or "\n" in name:
+        return "\\" + name.replace("\\", "\\\\").replace("\n", "\\n")
+    return name
+
+
+def _unescape_manifest_name(name: str) -> str:
+    if name.startswith("\\"):
+        return name[1:].replace("\\n", "\n").replace("\\\\", "\\")
+    return name
+
+
+def create_checksum_manifest(output: Path, inputs: list[Path],
+                             algorithm: str = "sha256") -> list[ChecksumEntry]:
+    """生成校验清单（学 NanaZip/PeaZip 哈希工具 + coreutils 格式）。
+
+    每行 `哈希 *相对路径`，相对清单所在目录，`sha256sum -c` 可直接
+    验证。目录递归展开；清单文件本身不会被算进去；没有文件时报错
+    不写空清单。
+    """
+    algo = _normalize_hash_algorithm(algorithm)
+    if algo == "crc32":
+        raise ValueError("crc32 太弱，不适合做校验清单，请用 sha256 等算法")
+    files = _iter_input_files(inputs)
+    output_resolved = output.resolve()
+    files = [f for f in files if f.resolve() != output_resolved]
+    if not files:
+        raise ValueError("没有可校验的文件（输入是空目录？）")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    base = output.parent.resolve()
+    entries: list[ChecksumEntry] = []
+    lines: list[str] = []
+    for path in files:
+        digest = hash_file(path, algo)
+        try:
+            shown = str(path.resolve().relative_to(base))
+        except ValueError:
+            shown = str(path.resolve())  # 不在清单目录下就写绝对路径
+        shown = shown.replace(os.sep, "/")
+        lines.append(f"{digest} *{_escape_manifest_name(shown)}")
+        entries.append(ChecksumEntry(Path(shown), digest))
+    output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return entries
+
+
+def verify_checksum_manifest(manifest: Path,
+                             algorithm: str | None = None
+                             ) -> list[ChecksumEntry]:
+    """验证校验清单：逐个文件重算哈希比对。
+
+    算法可由 --algorithm 指定，否则按清单后缀（.sha256 等）或哈希
+    长度推断。文件不存在/内容变化逐个报告，不中断其余校验。
+    """
+    if not manifest.exists():
+        raise FileNotFoundError(f"找不到校验清单：{manifest}")
+    algo = (_normalize_hash_algorithm(algorithm) if algorithm else None)
+    if algo is None:
+        suffix = manifest.suffix.lower().lstrip(".")
+        if suffix in HASH_ALGORITHMS:
+            algo = suffix
+    results: list[ChecksumEntry] = []
+    for raw_line in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^(\\?[0-9a-fA-F]+)\s+\*?(.*)$", line)
+        if not match:
+            results.append(ChecksumEntry(Path(line), "", "error",
+                                         "清单行格式不对"))
+            continue
+        digest, name = match.group(1).lower(), match.group(2).strip()
+        line_algo = algo or _HASH_DIGEST_LENGTHS.get(len(digest))
+        if line_algo is None:
+            results.append(ChecksumEntry(
+                Path(name), digest, "error",
+                "推断不出哈希算法，请用 --algorithm 指定"))
+            continue
+        shown = _unescape_manifest_name(name)
+        target = Path(shown)
+        if not target.is_absolute():
+            target = manifest.parent / target
+        if not target.is_file():
+            results.append(ChecksumEntry(Path(shown), digest, "missing"))
+            continue
+        try:
+            actual = hash_file(target, line_algo)
+        except OSError as exc:
+            results.append(ChecksumEntry(Path(shown), digest, "error",
+                                         str(exc)))
+            continue
+        status = "ok" if actual.lower() == digest else "mismatch"
+        results.append(ChecksumEntry(Path(shown), digest, status, actual))
+    if not results:
+        raise ValueError("校验清单是空的（没有可验证的行）")
+    return results
+
+
+@dataclass
+class ArchiveSearchHit:
+    """包内搜索的一个命中。"""
+
+    name: str
+    size: int
+    matched_in: str             # name / content / name+content
+    snippet: str = ""
+
+    def describe(self) -> str:
+        where = {"name": "文件名", "content": "内容",
+                 "name+content": "文件名+内容"}[self.matched_in]
+        text = f"{self.name}  ({format_size(self.size)}，命中{where})"
+        if self.snippet:
+            text += f"\n    …{self.snippet}…"
+        return text
+
+
+@dataclass
+class ArchiveSearchResult:
+    hits: list[ArchiveSearchHit]
+    scanned: int = 0            # 实际搜了内容的条目数
+    skipped_large: int = 0      # 超过内容搜索上限跳过的
+    skipped_binary: int = 0     # 二进制内容跳过的
+    unreadable: int = 0         # 加密/损坏读不了的
+
+
+def search_archive(archive: Path, query: str, regex: bool = False,
+                   content: bool = False, case_sensitive: bool = False,
+                   password: str | None = None,
+                   max_content_bytes: int = 2 * 1024**2
+                   ) -> ArchiveSearchResult:
+    """包内搜索（学 PeaZip search in archives、好压包内文件查找）。
+
+    默认搜文件名；content=True 连文本内容一起搜（单条目上限
+    max_content_bytes，二进制/超大/读不了的跳过并计数报告，不崩溃）。
+    regex=True 时 query 是正则表达式。链接条目不读内容（防逃逸）。
+    """
+    if not query:
+        raise ValueError("搜索关键词不能为空")
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        pattern = re.compile(query if regex else re.escape(query), flags)
+    except re.error as exc:
+        raise ValueError(f"正则表达式写错了：{exc}") from exc
+    result = ArchiveSearchResult(hits=[])
+    for entry in inspect_archive(archive):
+        if entry.is_dir:
+            continue
+        name_hit = bool(pattern.search(entry.name))
+        snippet = ""
+        content_hit = False
+        if content and not entry.is_link:
+            if entry.size > max_content_bytes:
+                result.skipped_large += 1
+            else:
+                try:
+                    data = read_archive_entry(
+                        archive, entry.name, password=password,
+                        limit=max_content_bytes + 1)
+                except Exception:  # noqa: BLE001 - 加密/损坏条目计数跳过
+                    result.unreadable += 1
+                    data = b""
+                if data:
+                    if b"\x00" in data[:8192]:
+                        result.skipped_binary += 1
+                    else:
+                        result.scanned += 1
+                        text = data.decode("utf-8", errors="replace")
+                        match = pattern.search(text)
+                        if match:
+                            content_hit = True
+                            start = max(0, match.start() - 40)
+                            snippet = " ".join(
+                                text[start:match.end() + 40].split())
+        if name_hit or content_hit:
+            matched = ("name+content" if name_hit and content_hit
+                       else "name" if name_hit else "content")
+            result.hits.append(ArchiveSearchHit(
+                entry.name, entry.size, matched, snippet))
+    return result
+
+
+@dataclass
+class SeparateResult:
+    """分别压缩中一个输入的结果（单个失败不中断其余）。"""
+
+    source: Path
+    output: Path | None
+    ok: bool
+    error: str = ""
+
+
+def compress_separate(output_dir: Path, inputs: list[Path],
+                      fmt: str = "zip", level: int = 9,
+                      password: str | None = None,
+                      exclude: list[str] | None = None,
+                      clean_junk: bool = False, progress=None,
+                      cancel_event=None) -> list[SeparateResult]:
+    """分别压缩（学 PeaZip add to separate archives）：每个文件/文件夹
+    各压一个包（照片1.jpg.zip、文件夹.zip），重名自动加 -2/-3，
+    单个失败不中断其余，失败不留半截包。"""
+    normalized = fmt.lower().lstrip(".")
+    if normalized not in ("zip", "7z", "tar", "tar.gz", "tgz",
+                          "tar.bz2", "tar.xz"):
+        raise ValueError(
+            f"分别压缩只支持 zip/7z/tar/tar.gz 等打包格式，不支持：{fmt}")
+    if not inputs:
+        raise ValueError("至少要给一个要压缩的文件或文件夹")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results: list[SeparateResult] = []
+    used_names: set[str] = set()
+    for index, item in enumerate(inputs, 1):
+        _check_cancel(cancel_event)
+        base_name = f"{item.name}.{normalized}"
+        candidate, counter = base_name, 2
+        while candidate.lower() in used_names or \
+                (output_dir / candidate).exists():
+            stem = item.name
+            candidate = f"{stem}-{counter}.{normalized}"
+            counter += 1
+        used_names.add(candidate.lower())
+        output = output_dir / candidate
+        try:
+            compress(output, [item], level=level, password=password,
+                     exclude=exclude, clean_junk=clean_junk,
+                     cancel_event=cancel_event)
+            results.append(SeparateResult(item, output, True))
+        except Exception as exc:  # noqa: BLE001 - 单个失败汇总报告
+            output.unlink(missing_ok=True)
+            results.append(SeparateResult(
+                item, None, False, str(exc) or exc.__class__.__name__))
+        _report(progress, index, len(inputs), item.name)
+    return results
+
+
+# ---------------- 剪贴板文件列表（粘贴压缩） ----------------
+
+def parse_clipboard_file_list(text: str) -> list[Path]:
+    """把剪贴板里的文件列表解析成路径（学 WinRAR 粘贴文件进压缩包）。
+
+    认这些形态：每行一个路径、带引号的路径、file:// URI 列表
+    （Linux/macOS 文件管理器复制文件时就是 text/uri-list）、GNOME 的
+    x-special/gnome-copied-files（首行 copy/cut）、JSON 字符串数组。
+    去重保序；不存在的路径也保留，由调用方报告跳过，不在这里丢。
+    """
+    if not text or not text.strip():
+        return []
+    stripped = text.strip()
+    lines: list[str] = []
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                lines = [str(item) for item in parsed]
+        except (ValueError, TypeError):
+            lines = []
+    if not lines:
+        lines = stripped.splitlines()
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for raw_line in lines:
+        line = raw_line.strip().strip("\x00")
+        if not line or line.startswith("#"):
+            continue
+        if line.lower() in ("copy", "cut"):  # GNOME 复制文件头
+            continue
+        if len(line) >= 2 and line[0] == line[-1] and line[0] in "\"'":
+            line = line[1:-1].strip()
+        if line.lower().startswith("file://"):
+            parsed = urlparse(line)
+            decoded = unquote(parsed.path)
+            if parsed.netloc and parsed.netloc not in ("", "localhost"):
+                decoded = f"//{parsed.netloc}{decoded}"
+            if re.match(r"^/[a-zA-Z]:", decoded):  # file:///C:/... 
+                decoded = decoded[1:]
+            line = decoded
+        if not line:
+            continue
+        path = Path(line).expanduser()
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            paths.append(path)
+    return paths
+
+
+def _clipboard_text_via_command() -> str:
+    """Linux/macOS 用系统工具读剪贴板文本/URI 列表；都没有就明确报错。"""
+    if sys.platform == "darwin":
+        commands = [["pbpaste"]]
+    elif sys.platform.startswith("linux"):
+        commands = [
+            ["wl-paste", "--type", "text/uri-list"],
+            ["wl-paste", "--no-newline"],
+            ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"],
+            ["xclip", "-selection", "clipboard", "-o"],
+            ["xsel", "--clipboard", "--output"],
+        ]
+    else:
+        commands = []
+    for command in commands:
+        if shutil.which(command[0]) is None:
+            continue
+        try:
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout
+    raise ValueError(
+        "读不到剪贴板文件列表：请先在文件管理器里复制文件，"
+        "或用 --list-file 文件 / --stdin 传入路径列表"
+        "（Linux 需要 wl-paste、xclip 或 xsel 之一）")
+
+
+def _clipboard_files_windows() -> list[Path]:
+    """Windows 读 CF_HDROP：资源管理器复制文件时剪贴板里就是它。"""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32   # type: ignore[attr-defined]
+    shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+    cf_hdrop = 15
+    if not user32.OpenClipboard(None):
+        raise ValueError("打不开剪贴板，请稍后再试")
+    try:
+        handle = user32.GetClipboardData(cf_hdrop)
+        if not handle:
+            return []
+        count = shell32.DragQueryFileW(handle, 0xFFFFFFFF, None, 0)
+        paths = []
+        for index in range(count):
+            length = shell32.DragQueryFileW(handle, index, None, 0)
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            shell32.DragQueryFileW(handle, index, buffer, length + 1)
+            paths.append(Path(buffer.value))
+        return paths
+    finally:
+        user32.CloseClipboard()
+
+
+def read_clipboard_file_paths() -> list[Path]:
+    """读系统剪贴板里的文件列表。
+
+    Windows 读 CF_HDROP（资源管理器复制文件）；Linux 读
+    text/uri-list（wl-paste/xclip/xsel）；macOS 读 pbpaste 文本。
+    剪贴板里不是文件列表时返回空列表或明确报错，不瞎猜。
+    """
+    if sys.platform == "win32":
+        paths = _clipboard_files_windows()
+        if paths:
+            return paths
+    return parse_clipboard_file_list(_clipboard_text_via_command())
+
+
+@dataclass
+class ClipboardCompressResult:
+    """剪贴板粘贴压缩的结果：用了哪些、跳过了哪些不存在的。"""
+
+    output: Path
+    used: list[Path]
+    missing: list[Path]
+
+
+def compress_clipboard_files(output: Path, paths: list[Path] | None = None,
+                             level: int = 9, password: str | None = None,
+                             comment: str | None = None, progress=None,
+                             cancel_event=None, exclude: list[str] | None = None,
+                             clean_junk: bool = False) -> ClipboardCompressResult:
+    """把剪贴板文件列表压缩（paths 不给就读系统剪贴板）。
+
+    不存在的路径跳过并报告；一个存在的都没有时明确报错、不留空包。
+    """
+    if paths is None:
+        paths = read_clipboard_file_paths()
+    used = [p for p in paths if p.exists()]
+    missing = [p for p in paths if not p.exists()]
+    if not used:
+        raise ValueError(
+            "剪贴板里没有可压缩的文件：请先在文件管理器里复制文件再粘贴压缩"
+            + (f"（解析到 {len(missing)} 个不存在的路径）" if missing else ""))
+    result = compress(output, used, level=level, password=password,
+                      comment=comment, progress=progress,
+                      cancel_event=cancel_event, exclude=exclude,
+                      clean_junk=clean_junk)
+    return ClipboardCompressResult(result, used, missing)
+
+
+# ---------------- 压缩包注释 / 笔记 ----------------
+
+def _encode_comment(text: str) -> bytes:
+    encoded = text.encode("utf-8")
+    if len(encoded) > ZIP_COMMENT_LIMIT:
+        raise ValueError(
+            f"注释太长：{len(encoded)} 字节，ZIP 注释上限 "
+            f"{ZIP_COMMENT_LIMIT} 字节（约 {ZIP_COMMENT_LIMIT // 3} 个汉字），"
+            "请精简后再保存（不会偷偷截断）")
+    return encoded
+
+
+def _decode_comment(raw: bytes) -> str:
+    if not raw:
+        return ""
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("cp437", errors="replace")
+
+
+def get_archive_comment(archive: Path) -> str:
+    """读压缩包注释/笔记。zip 读标准注释字段；rar 尽力读（需 rarfile）。
+
+    其他格式没有标准注释字段，明确报错而不是假装为空。
+    """
+    if not archive.exists():
+        raise FileNotFoundError(f"找不到压缩包：{archive}")
+    if _is_zip(archive):
+        with zipfile.ZipFile(archive) as zf:
+            return _decode_comment(zf.comment)
+    if _is_rar(archive):
+        rarfile = _require("rarfile", "rarfile", note="（还需要系统装 unrar）")
+        with rarfile.RarFile(archive) as rf:
+            comment = getattr(rf, "comment", None) or b""
+            if isinstance(comment, str):
+                return comment
+            return _decode_comment(comment)
+    raise ValueError("这个格式没有标准注释字段：注释/笔记目前支持 .zip（读也支持 .rar）")
+
+
+def set_archive_comment(archive: Path, text: str) -> str:
+    """写/改 zip 压缩包注释（空字符串 = 清除）。返回写入的注释。
+
+    只改中央目录末尾的注释，不重压包内文件；超长明确报错不截断。
+    """
+    if not archive.exists():
+        raise FileNotFoundError(f"找不到压缩包：{archive}")
+    if not _is_zip(archive):
+        raise ValueError("写压缩包注释目前只支持 .zip（其他格式没有标准注释字段）")
+    encoded = _encode_comment(text)
+    with zipfile.ZipFile(archive, "a") as zf:
+        zf.comment = encoded
+    return get_archive_comment(archive)
+
+
+def get_entry_comment(archive: Path, name: str) -> str:
+    """读 zip 包内单个文件的注释（学 Bandizip 文件注释）。"""
+    if not archive.exists():
+        raise FileNotFoundError(f"找不到压缩包：{archive}")
+    if not _is_zip(archive):
+        raise ValueError("包内文件注释目前只支持 .zip")
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            if decode_zip_name(info) == name or info.filename == name:
+                return _decode_comment(info.comment)
+    raise ValueError(f"包里没有这个文件：{name}")
+
+
+def set_entry_comment(archive: Path, name: str, text: str) -> str:
+    """写 zip 包内单个文件的注释（重写包，保留包注释和其他条目注释）。"""
+    get_entry_comment(archive, name)  # 先确认条目存在
+    _encode_comment(text)            # 先确认不超长
+    _rewrite_zip(archive, [], set(), entry_comments={name: text})
+    return get_entry_comment(archive, name)
+
+
+# ---------------- 压缩密码：强密码生成 + 加密密码箱 ----------------
+# 学 Bandizip Pro / PeaZip 的密码管理器，但只管「压缩包密码」这一件事。
+# 密码箱用标准库 hashlib/hmac/secrets：PBKDF2-HMAC-SHA256 派生密钥、
+# HMAC 计数器流加密 + Encrypt-then-MAC 校验；主密码不对或文件被改
+# 都会校验失败。文件权限尽量设 0600。主密码丢了无法找回（没后门）。
+
+VAULT_DEFAULT_PATH = Path.home() / ".xiaogou-zip-vault.json"
+_VAULT_ITERATIONS = 600_000
+
+
+def generate_password(length: int = 20, symbols: bool = True) -> str:
+    """生成强随机密码（secrets 取样，每类字符至少一个）。"""
+    if length < 8:
+        raise ValueError("密码长度至少 8 位（建议 16 位以上）")
+    groups = [string.ascii_lowercase, string.ascii_uppercase, string.digits]
+    if symbols:
+        groups.append("!@#$%^&*()-_=+[]{}<>?")
+    alphabet = "".join(groups)
+    chars = [secrets.choice(group) for group in groups]
+    chars += [secrets.choice(alphabet) for _ in range(length - len(chars))]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def password_strength(password: str) -> str:
+    """粗略强度评级（长度 + 字符类别），给用户一个直观参考。"""
+    if not password:
+        return "空"
+    classes = sum(bool(re.search(pattern, password)) for pattern in
+                  (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
+    score = len(password) * classes
+    if len(password) >= 16 and classes >= 3:
+        return "强"
+    if score >= 40:
+        return "中"
+    return "弱（建议用「生成强密码」）"
+
+
+def _vault_keys(master: str, salt: bytes, nonce: bytes,
+                iterations: int) -> tuple[bytes, bytes]:
+    master_key = hashlib.pbkdf2_hmac(
+        "sha256", master.encode("utf-8"), salt, iterations, dklen=32)
+    enc_key = hmac.new(master_key, b"enc:" + nonce, hashlib.sha256).digest()
+    mac_key = hmac.new(master_key, b"mac:" + nonce, hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _vault_xor(data: bytes, enc_key: bytes, nonce: bytes) -> bytes:
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(data):
+        stream += hmac.new(enc_key, nonce + counter.to_bytes(8, "big"),
+                           hashlib.sha256).digest()
+        counter += 1
+    return bytes(a ^ b for a, b in zip(data, stream))
+
+
+def _vault_load(path: Path, master: str) -> tuple[dict, int]:
+    """解密密码箱，返回 (entries, iterations)；不存在返回空箱。"""
+    if not master:
+        raise ValueError("主密码不能为空")
+    if not path.exists():
+        return {}, _VAULT_ITERATIONS
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        salt = base64.b64decode(doc["salt"])
+        nonce = base64.b64decode(doc["nonce"])
+        ciphertext = base64.b64decode(doc["ciphertext"])
+        mac = base64.b64decode(doc["mac"])
+        iterations = int(doc["iterations"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError("密码箱文件损坏或不是本工具的密码箱") from exc
+    enc_key, mac_key = _vault_keys(master, salt, nonce, iterations)
+    expected = hmac.new(mac_key, salt + nonce + ciphertext,
+                        hashlib.sha256).digest()
+    if not hmac.compare_digest(mac, expected):
+        raise ValueError("主密码不对，或密码箱已被篡改")
+    plaintext = _vault_xor(ciphertext, enc_key, nonce)
+    try:
+        entries = json.loads(plaintext.decode("utf-8"))["entries"]
+    except (ValueError, KeyError, UnicodeDecodeError) as exc:
+        raise ValueError("密码箱内容损坏") from exc
+    return entries, iterations
+
+
+def _vault_save(path: Path, master: str, entries: dict,
+                iterations: int) -> None:
+    salt, nonce = secrets.token_bytes(16), secrets.token_bytes(16)
+    enc_key, mac_key = _vault_keys(master, salt, nonce, iterations)
+    plaintext = json.dumps({"entries": entries},
+                           ensure_ascii=False).encode("utf-8")
+    ciphertext = _vault_xor(plaintext, enc_key, nonce)
+    mac = hmac.new(mac_key, salt + nonce + ciphertext,
+                   hashlib.sha256).digest()
+    doc = {"app": "xiaogou-zip-vault", "version": 1,
+           "kdf": "pbkdf2-hmac-sha256", "iterations": iterations,
+           "salt": base64.b64encode(salt).decode(),
+           "nonce": base64.b64encode(nonce).decode(),
+           "ciphertext": base64.b64encode(ciphertext).decode(),
+           "mac": base64.b64encode(mac).decode()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="zip-tool-vault-",
+                                    dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp_name, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def vault_add(path: Path, master: str, name: str, password: str,
+              note: str = "", iterations: int | None = None) -> list[str]:
+    """把一个压缩包密码存进加密密码箱（同名覆盖），返回全部名称。
+
+    密码箱不存在时用 master 新建。主密码只用来派生密钥，不落盘。
+    """
+    if not name.strip():
+        raise ValueError("名称不能为空（如「工作备份包」）")
+    if not password:
+        raise ValueError("要保存的压缩包密码不能为空")
+    entries, existing_iterations = _vault_load(path, master)
+    entries[name.strip()] = {"password": password, "note": note}
+    _vault_save(path, master, entries,
+                iterations or existing_iterations)
+    return sorted(entries)
+
+
+def vault_list(path: Path, master: str) -> list[str]:
+    """列出密码箱里的名称（不显示密码本身）。"""
+    entries, _iterations = _vault_load(path, master)
+    return sorted(entries)
+
+
+def vault_get(path: Path, master: str, name: str) -> str:
+    """取出某个名称对应的压缩包密码。"""
+    entries, _iterations = _vault_load(path, master)
+    if name not in entries:
+        raise ValueError(f"密码箱里没有「{name}」"
+                         + (f"（现有：{'、'.join(sorted(entries))}）"
+                            if entries else "（密码箱是空的）"))
+    return entries[name]["password"]
+
+
+def vault_remove(path: Path, master: str, name: str) -> list[str]:
+    """从密码箱删除一条，返回剩余名称。"""
+    entries, iterations = _vault_load(path, master)
+    if name not in entries:
+        raise ValueError(f"密码箱里没有「{name}」")
+    del entries[name]
+    _vault_save(path, master, entries, iterations)
+    return sorted(entries)

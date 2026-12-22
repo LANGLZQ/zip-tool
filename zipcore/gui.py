@@ -13,10 +13,12 @@ import threading
 from pathlib import Path
 
 from .core import (VERSION, batch_convert_images, batch_extract, compress,
-                   extract, extract_archive_image, extract_archive_images,
-                   inspect_archive, list_archive_images, preview_entry,
-                   read_archive_entry, repair_zip, safety_report,
-                   smart_extract)
+                   compress_separate, create_checksum_manifest, extract,
+                   extract_archive_image, extract_archive_images,
+                   find_duplicates, format_size, inspect_archive,
+                   list_archive_images, preview_entry, read_archive_entry,
+                   repair_zip, safety_report, search_archive, smart_extract,
+                   verify_checksum_manifest)
 
 THEMES = {
     "light": {"bg": "#f5f6f8", "surface": "#ffffff", "fg": "#1f2328",
@@ -34,9 +36,13 @@ IMAGE_TYPES = [("图片", "*.jpg *.jpeg *.png *.webp *.bmp *.gif *.tif *.tiff"),
                ("所有文件", "*.*")]
 # 按钮分组：界面按这个顺序两列排布，测试也核对这里不缺功能入口
 BUTTON_GROUPS = [
-    ("压缩与解压", ["压缩文件", "智能解压", "解压文件", "批量解压"]),
-    ("查看与修复", ["查看包内内容", "包内文件浏览", "包内图片预览", "ZIP 修复抢救"]),
+    ("压缩与解压", ["压缩文件", "智能解压", "解压文件", "批量解压",
+                    "文件管理器（双栏）", "粘贴剪贴板压缩", "分别压缩"]),
+    ("查看与修复", ["查看包内内容", "包内文件浏览", "包内图片预览",
+                    "ZIP 修复抢救", "压缩包注释/笔记", "包内搜索",
+                    "查找重复文件", "校验清单"]),
     ("图片工具", ["批量图片转换/压缩"]),
+    ("密码工具", ["生成强密码", "压缩密码箱"]),
     ("其他", ["深色/浅色模式", "取消当前任务"]),
 ]
 FONT_TITLE = ("", 17, "bold")
@@ -63,19 +69,19 @@ def run_gui() -> int:
         root = tk.Tk()
         has_dnd = False
     root.title(f"小狗压缩工具 v{VERSION}")
-    root.geometry("560x700")
-    root.minsize(500, 640)
+    root.geometry("560x960")
+    root.minsize(500, 900)
     theme_state = {"dark": False}
     current_archive = {"path": None}
     cancel_event = threading.Event()
     action_buttons: list = []
 
     # ---------------- 基础控件：标题 / 状态栏 / 进度 / 密码 ----------------
-    tk.Label(root, text="小狗压缩工具 🐶", font=FONT_TITLE).pack(pady=(16, 2))
+    tk.Label(root, text="小狗压缩工具 🐶", font=FONT_TITLE).pack(pady=(8, 2))
     hint = ("拖文件进来压缩 · 拖一个压缩包智能解压 · 拖多个压缩包批量解压"
             if has_dnd else "提示：安装 tkinterdnd2 后支持拖拽")
     hint_label = tk.Label(root, text=hint, font=FONT_BODY)
-    hint_label.pack(pady=(0, 8))
+    hint_label.pack(pady=(0, 5))
 
     status_label = tk.Label(root, text="就绪：选一个功能开始吧", font=FONT_STATUS,
                             anchor="w", padx=PAD, pady=7)
@@ -92,8 +98,18 @@ def run_gui() -> int:
                              font=FONT_BODY)
     password_hint.pack(side="left")
 
+    clean_junk_var = tk.BooleanVar(value=False)
+    junk_row = tk.Frame(root)
+    junk_row.pack(fill="x", padx=PAD, pady=(0, 4))
+    tk.Checkbutton(
+        junk_row, text="压缩时排除系统垃圾（.DS_Store/__MACOSX/Thumbs.db，学 Keka）",
+        variable=clean_junk_var, font=FONT_BODY).pack(side="left")
+
     def gui_password():
         return password_entry.get() or None
+
+    def gui_clean_junk() -> bool:
+        return bool(clean_junk_var.get())
 
     def set_status(text: str) -> None:
         root.after(0, lambda: status_label.config(text=text))
@@ -147,7 +163,8 @@ def run_gui() -> int:
         run_async(
             lambda: compress(Path(output), [Path(f) for f in files],
                              password=gui_password(), progress=gui_progress,
-                             cancel_event=cancel_event),
+                             cancel_event=cancel_event,
+                             clean_junk=gui_clean_junk()),
             "已压缩到")
 
     def _pick_archive_and_dir(title: str):
@@ -261,11 +278,28 @@ def run_gui() -> int:
         current_archive["path"] = Path(archive)
         window = tk.Toplevel(root)
         window.title(f"包内文件：{Path(archive).name}")
-        window.geometry("540x460")
+        window.geometry("540x500")
+        filter_row = tk.Frame(window)
+        filter_row.pack(fill="x", padx=PAD, pady=(PAD, 4))
+        tk.Label(filter_row, text="即时过滤", font=FONT_BODY).pack(side="left")
+        browse_filter_var = tk.StringVar()
+        browse_filter_entry = tk.Entry(
+            filter_row, textvariable=browse_filter_var, font=FONT_BODY)
+        browse_filter_entry.pack(side="left", fill="x", expand=True, padx=6)
         listbox = tk.Listbox(window, width=72, height=16, font=FONT_BODY)
-        listbox.pack(padx=PAD, pady=PAD, fill="both", expand=True)
-        for entry in entries:
-            listbox.insert("end", f"{entry.name}  ({entry.size} 字节)")
+        listbox.pack(padx=PAD, pady=4, fill="both", expand=True)
+        visible = {"entries": list(entries)}
+
+        def refresh_browse(_event=None) -> None:
+            keyword = browse_filter_var.get().strip().lower()
+            visible["entries"] = [
+                e for e in entries if keyword in e.name.lower()]
+            listbox.delete(0, "end")
+            for entry in visible["entries"]:
+                listbox.insert("end", f"{entry.name}  ({entry.size} 字节)")
+
+        browse_filter_entry.bind("<KeyRelease>", refresh_browse)
+        refresh_browse()
         preview_text = tk.Text(window, height=8, wrap="word", font=FONT_BODY)
         preview_text.pack(padx=PAD, pady=(0, 6), fill="x")
 
@@ -273,7 +307,7 @@ def run_gui() -> int:
             selection = listbox.curselection()
             if not selection:
                 return
-            entry = entries[selection[0]]
+            entry = visible["entries"][selection[0]]
             preview_text.delete("1.0", "end")
             if entry.is_dir:
                 preview_text.insert("end", "这是文件夹")
@@ -383,10 +417,24 @@ def run_gui() -> int:
                         f"失败 {len(failed)} 张 -> {output_dir}")
             run_async(work, "包内图片提取完成")
 
+        def step_image(delta: int) -> None:
+            # 包内连续看图（学好压）：上一张/下一张翻页，不用逐个点
+            selection = listbox.curselection()
+            index = (selection[0] + delta) if selection else 0
+            index = max(0, min(len(images) - 1, index))
+            listbox.selection_clear(0, "end")
+            listbox.selection_set(index)
+            listbox.see(index)
+            show_image()
+
         listbox.bind("<Double-Button-1>", show_image)
+        window.bind("<Left>", lambda _e: step_image(-1))
+        window.bind("<Right>", lambda _e: step_image(1))
         row = tk.Frame(window)
         row.pack(pady=(0, PAD))
-        for text, command in (("预览选中图片", show_image),
+        for text, command in (("⬅ 上一张", lambda: step_image(-1)),
+                              ("预览选中图片", show_image),
+                              ("下一张 ➡", lambda: step_image(1)),
                               ("提取选中图片", extract_selected),
                               ("提取全部图片", extract_all)):
             tk.Button(row, text=text, font=FONT_BODY,
@@ -451,6 +499,592 @@ def run_gui() -> int:
                   command=start).pack(pady=PAD)
         apply_theme()
 
+    def do_separate() -> None:
+        """分别压缩（学 PeaZip）：每个文件各压一个包。"""
+        files = filedialog.askopenfilenames(
+            title="选择要分别压缩的文件（每个文件一个包，可多选）")
+        if not files:
+            return
+        output_dir = filedialog.askdirectory(
+            title="选择输出目录（每个文件生成一个 .zip）")
+        if not output_dir:
+            return
+
+        def work():
+            results = compress_separate(
+                Path(output_dir), [Path(f) for f in files],
+                password=gui_password(), clean_junk=gui_clean_junk(),
+                progress=gui_progress, cancel_event=cancel_event)
+            failed = [r for r in results if not r.ok]
+            summary = (f"成功 {len(results) - len(failed)} 个，"
+                       f"失败 {len(failed)} 个 -> {output_dir}")
+            if failed:
+                summary += "\n失败：" + "；".join(
+                    f"{r.source.name}（{r.error}）" for r in failed[:5])
+            return summary
+        run_async(work, "分别压缩完成")
+
+    def do_search_archive() -> None:
+        """包内搜索（学 PeaZip/好压包内文件查找）：文件名+可选内容。"""
+        archive = filedialog.askopenfilename(title="选择要搜索的压缩包",
+                                             filetypes=ARCHIVE_TYPES)
+        if not archive:
+            return
+        archive_path = Path(archive)
+        window = tk.Toplevel(root)
+        window.title(f"包内搜索：{archive_path.name}")
+        window.geometry("560x520")
+        row = tk.Frame(window)
+        row.pack(fill="x", padx=PAD, pady=PAD)
+        tk.Label(row, text="关键词", font=FONT_BODY).pack(side="left")
+        query_var = tk.StringVar()
+        query_entry = tk.Entry(row, textvariable=query_var, font=FONT_BODY)
+        query_entry.pack(side="left", fill="x", expand=True, padx=6)
+        content_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(row, text="连内容一起搜", variable=content_var,
+                       font=FONT_BODY).pack(side="left")
+        listbox = tk.Listbox(window, width=76, height=18, font=FONT_BODY)
+        listbox.pack(padx=PAD, fill="both", expand=True)
+        search_status = tk.Label(window, text="输入关键词后点「搜索」"
+                                 "（大文件/二进制内容自动跳过）",
+                                 font=FONT_BODY, anchor="w")
+        search_status.pack(fill="x", padx=PAD, pady=6)
+
+        def run_search(_event=None) -> None:
+            query = query_var.get().strip()
+            if not query:
+                search_status.config(text="❌ 先输入关键词")
+                return
+            try:
+                result = search_archive(
+                    archive_path, query, content=bool(content_var.get()),
+                    password=gui_password())
+            except Exception as exc:  # noqa: BLE001
+                search_status.config(text=f"❌ {exc}")
+                return
+            listbox.delete(0, "end")
+            for hit in result.hits:
+                listbox.insert("end", hit.describe().replace("\n", " "))
+            search_status.config(
+                text=f"找到 {len(result.hits)} 个命中"
+                     f"（搜了 {result.scanned} 个条目内容，"
+                     f"跳过超大 {result.skipped_large}、"
+                     f"二进制 {result.skipped_binary}、"
+                     f"读不了 {result.unreadable}）")
+
+        query_entry.bind("<Return>", run_search)
+        tk.Button(window, text="搜索", font=FONT_GROUP,
+                  command=run_search).pack(pady=(0, PAD))
+        query_entry.focus_set()
+        apply_theme()
+
+    def do_duplicates() -> None:
+        """查找重复文件（学 PeaZip）：只报告，绝不自动删除。"""
+        directory = filedialog.askdirectory(
+            title="选择要查找重复文件的文件夹（递归查找）")
+        if not directory:
+            return
+
+        def work():
+            groups = find_duplicates(
+                [Path(directory)], progress=gui_progress,
+                cancel_event=cancel_event)
+            if not groups:
+                return f"{directory} 里没发现重复文件 ✅"
+            wasted = sum(g.wasted_bytes for g in groups)
+            lines = [f"共 {len(groups)} 组重复，只留一份可省 "
+                     f"{format_size(wasted)}（只报告，不自动删除）"]
+            for group in groups[:8]:
+                lines.append(group.describe())
+            if len(groups) > 8:
+                lines.append(f"…还有 {len(groups) - 8} 组，"
+                             "命令行 duplicates 看全部")
+            return "\n".join(lines)
+        run_async(work, "重复文件查找完成")
+
+    def do_checksum() -> None:
+        """校验清单（学 NanaZip/PeaZip 哈希）：生成或验证 sha256 清单。"""
+        window = tk.Toplevel(root)
+        window.title("校验清单（SHA-256）")
+        window.geometry("480x300")
+        tk.Label(window, text="生成清单：选文件后保存 .sha256 清单，"
+                 "以后能验证文件有没有被改（sha256sum -c 也能验）。\n"
+                 "验证清单：选已有清单，逐个重算哈希比对。",
+                 font=FONT_BODY, wraplength=440).pack(padx=PAD, pady=PAD)
+        ck_status = tk.Label(window, text="选一个操作开始", font=FONT_BODY,
+                             wraplength=440)
+        ck_status.pack(padx=PAD, pady=6)
+
+        def create_it() -> None:
+            files = filedialog.askopenfilenames(title="选择要生成清单的文件")
+            if not files:
+                return
+            output = filedialog.asksaveasfilename(
+                title="保存校验清单", defaultextension=".sha256",
+                filetypes=[("SHA-256 清单", "*.sha256"),
+                           ("所有文件", "*.*")])
+            if not output:
+                return
+            try:
+                entries = create_checksum_manifest(
+                    Path(output), [Path(f) for f in files])
+                ck_status.config(
+                    text=f"✅ 清单已生成：{output}（{len(entries)} 个文件）")
+                set_status(f"✅ 校验清单已生成：{Path(output).name}")
+            except Exception as exc:  # noqa: BLE001
+                ck_status.config(text=f"❌ {exc}")
+
+        def verify_it() -> None:
+            manifest = filedialog.askopenfilename(
+                title="选择校验清单",
+                filetypes=[("校验清单", "*.sha256 *.sha512 *.md5 *.sha1"),
+                           ("所有文件", "*.*")])
+            if not manifest:
+                return
+            try:
+                results = verify_checksum_manifest(Path(manifest))
+            except Exception as exc:  # noqa: BLE001
+                ck_status.config(text=f"❌ {exc}")
+                return
+            failed = [r for r in results if r.status != "ok"]
+            text = (f"校验完成：通过 {len(results) - len(failed)} 个，"
+                    f"失败 {len(failed)} 个")
+            if failed:
+                text += "\n" + "\n".join(r.describe() for r in failed[:8])
+            ck_status.config(text=text)
+            set_status("✅ " + text.splitlines()[0] if not failed
+                       else "❌ " + text.splitlines()[0])
+
+        row = tk.Frame(window)
+        row.pack(pady=PAD)
+        tk.Button(row, text="生成清单", font=FONT_GROUP,
+                  command=create_it).pack(side="left", padx=5)
+        tk.Button(row, text="验证清单", font=FONT_GROUP,
+                  command=verify_it).pack(side="left", padx=5)
+        apply_theme()
+
+    def do_file_manager() -> None:
+        """双栏文件管理器（学 7-Zip/PeaZip）：左栏本地文件、右栏包内条目。
+
+        左栏多选压缩、双击进文件夹/打开压缩包到右栏；右栏多选条目
+        提取。带即时过滤框（学 PeaZip instant filter）。
+        """
+        from .core import browse_directory, extract_selected, is_archive_path
+        window = tk.Toplevel(root)
+        window.title("文件管理器（双栏）：左本地文件 · 右包内条目")
+        window.geometry("980x560")
+        state = {"dir": Path.home(), "entries": [], "archive": None,
+                 "archive_entries": []}
+        top = tk.Frame(window)
+        top.pack(fill="x", padx=PAD, pady=(PAD, 4))
+        tk.Label(top, text="当前目录", font=FONT_BODY).pack(side="left")
+        path_var = tk.StringVar(value=str(state["dir"]))
+        path_entry = tk.Entry(top, textvariable=path_var, font=FONT_BODY)
+        path_entry.pack(side="left", fill="x", expand=True, padx=6)
+        tk.Label(top, text="过滤", font=FONT_BODY).pack(side="left")
+        filter_var = tk.StringVar()
+        filter_entry = tk.Entry(top, textvariable=filter_var, width=16,
+                                font=FONT_BODY)
+        filter_entry.pack(side="left", padx=(4, 0))
+        pane_titles = tk.Frame(window)
+        pane_titles.pack(fill="x", padx=PAD)
+        tk.Label(pane_titles, text="左栏：本地文件（多选压缩）",
+                 font=FONT_GROUP).pack(side="left")
+        tk.Label(pane_titles, text="右栏：包内条目（双击压缩包打开，多选提取）",
+                 font=FONT_GROUP).pack(side="right")
+        panes = tk.Frame(window)
+        panes.pack(fill="both", expand=True, padx=PAD, pady=4)
+        left_box = tk.Listbox(panes, selectmode="extended", font=FONT_BODY,
+                              width=52)
+        left_box.pack(side="left", fill="both", expand=True)
+        right_box = tk.Listbox(panes, selectmode="extended", font=FONT_BODY,
+                               width=52)
+        right_box.pack(side="right", fill="both", expand=True, padx=(8, 0))
+        fm_status = tk.Label(window, text="双击文件夹进入、双击压缩包看包内；"
+                             "可多选后压缩/提取", font=FONT_STATUS, anchor="w",
+                             padx=PAD, pady=6)
+        fm_status.pack(fill="x", padx=PAD, pady=(2, 4))
+
+        def refresh_left() -> None:
+            try:
+                state["entries"] = browse_directory(
+                    state["dir"], filter_text=filter_var.get().strip())
+            except Exception as exc:  # noqa: BLE001
+                fm_status.config(text=f"❌ {exc}")
+                return
+            path_var.set(str(state["dir"]))
+            left_box.delete(0, "end")
+            for entry in state["entries"]:
+                left_box.insert("end", entry.describe())
+            fm_status.config(
+                text=f"📁 {state['dir']}（{len(state['entries'])} 项，"
+                     "选中后可压缩；双击压缩包在右栏看包内）")
+
+        def load_archive(archive: Path) -> None:
+            try:
+                state["archive_entries"] = inspect_archive(archive)
+            except Exception as exc:  # noqa: BLE001
+                fm_status.config(text=f"❌ 打开压缩包失败：{exc}")
+                return
+            state["archive"] = archive
+            right_box.delete(0, "end")
+            for entry in state["archive_entries"]:
+                icon = "📁" if entry.is_dir else "📄"
+                right_box.insert(
+                    "end", f"{icon} {entry.name}  ({entry.size} 字节)")
+            fm_status.config(
+                text=f"🗜️ {archive.name}：包内 {len(state['archive_entries'])} "
+                     "个条目，选中后点「提取选中条目」")
+
+        def selected_local() -> list:
+            return [state["entries"][i] for i in left_box.curselection()]
+
+        def on_left_double(_event=None) -> None:
+            selection = left_box.curselection()
+            if not selection:
+                return
+            entry = state["entries"][selection[0]]
+            if entry.is_dir:
+                state["dir"] = entry.path
+                filter_var.set("")
+                refresh_left()
+            elif is_archive_path(entry.path):
+                load_archive(entry.path)
+            else:
+                fm_status.config(text=f"📄 {entry.name}（选中后点「压缩选中」）")
+
+        def go_up() -> None:
+            if state["dir"].parent != state["dir"]:
+                state["dir"] = state["dir"].parent
+                filter_var.set("")
+                refresh_left()
+
+        def go_path(_event=None) -> None:
+            target = Path(path_var.get().strip()).expanduser()
+            if target.is_dir():
+                state["dir"] = target
+                refresh_left()
+            elif target.is_file() and is_archive_path(target):
+                load_archive(target)
+            else:
+                fm_status.config(text=f"❌ 路径不存在或不是目录：{target}")
+
+        def compress_selected() -> None:
+            chosen = selected_local()
+            if not chosen:
+                messagebox.showinfo("提示", "先在左栏选中要压缩的文件/文件夹")
+                return
+            output = filedialog.asksaveasfilename(
+                title="保存压缩包", defaultextension=".zip",
+                initialdir=str(state["dir"]),
+                filetypes=[("ZIP", "*.zip"), ("7Z", "*.7z"),
+                           ("TAR.GZ", "*.tar.gz")])
+            if not output:
+                return
+            paths = [entry.path for entry in chosen]
+            run_async(
+                lambda: compress(Path(output), paths,
+                                 password=gui_password(),
+                                 progress=gui_progress,
+                                 cancel_event=cancel_event,
+                                 clean_junk=gui_clean_junk()),
+                "已压缩选中到")
+
+        def extract_chosen_entries() -> None:
+            if state["archive"] is None:
+                messagebox.showinfo("提示", "先双击一个压缩包，在右栏打开它")
+                return
+            selection = right_box.curselection()
+            if not selection:
+                messagebox.showinfo("提示", "先在右栏选中要提取的条目")
+                return
+            output_dir = filedialog.askdirectory(title="选择提取目录")
+            if not output_dir:
+                return
+            names = [state["archive_entries"][i].name for i in selection]
+            archive = state["archive"]
+
+            def work():
+                written = extract_selected(
+                    archive, names, Path(output_dir),
+                    password=gui_password(), progress=gui_progress,
+                    cancel_event=cancel_event)
+                return f"{len(written)} 个文件 -> {output_dir}"
+            run_async(work, "选中条目提取完成")
+
+        def extract_whole() -> None:
+            if state["archive"] is None:
+                messagebox.showinfo("提示", "先双击一个压缩包，在右栏打开它")
+                return
+            output_dir = filedialog.askdirectory(title="选择解压目录")
+            if not output_dir:
+                return
+            archive = state["archive"]
+            run_async(
+                lambda: smart_extract(archive, Path(output_dir),
+                                      password=gui_password(),
+                                      progress=gui_progress,
+                                      cancel_event=cancel_event),
+                "已智能解压到")
+
+        left_box.bind("<Double-Button-1>", on_left_double)
+        path_entry.bind("<Return>", go_path)
+        filter_entry.bind("<KeyRelease>", lambda _e: refresh_left())
+        row = tk.Frame(window)
+        row.pack(pady=(0, PAD))
+        for text, command in (("⬆ 上级目录", go_up),
+                              ("刷新", refresh_left),
+                              ("压缩选中", compress_selected),
+                              ("提取选中条目", extract_chosen_entries),
+                              ("智能解压整个包", extract_whole)):
+            tk.Button(row, text=text, font=FONT_BODY,
+                      command=command).pack(side="left", padx=4)
+        refresh_left()
+        apply_theme()
+
+    def do_clipboard_compress() -> None:
+        """粘贴剪贴板文件列表压缩（学 WinRAR Ctrl+V 粘贴文件）。"""
+        from .core import (compress_clipboard_files,
+                           parse_clipboard_file_list,
+                           read_clipboard_file_paths)
+        paths: list = []
+        try:  # 先读 tkinter 剪贴板文本（路径/uri-list 形态）
+            paths = parse_clipboard_file_list(root.clipboard_get())
+        except Exception:  # noqa: BLE001 - 剪贴板为空/非文本
+            paths = []
+        if not any(p.exists() for p in paths):
+            try:  # 再试系统剪贴板（Windows CF_HDROP、Linux uri-list）
+                system_paths = read_clipboard_file_paths()
+                if any(p.exists() for p in system_paths):
+                    paths = system_paths
+            except Exception:  # noqa: BLE001
+                pass
+        used = [p for p in paths if p.exists()]
+        missing = [p for p in paths if not p.exists()]
+        if not used:
+            messagebox.showinfo(
+                "提示", "剪贴板里没有可压缩的文件。\n"
+                "请先在文件管理器里选中文件按 Ctrl+C 复制，再点这里"
+                "（或在主窗口按 Ctrl+V）。")
+            return
+        listing = "\n".join(str(p) for p in used[:10])
+        if len(used) > 10:
+            listing += f"\n…还有 {len(used) - 10} 个"
+        if missing:
+            listing += f"\n（另有 {len(missing)} 个路径不存在，将跳过）"
+        if not messagebox.askyesno(
+                "粘贴剪贴板压缩",
+                f"剪贴板里有 {len(used)} 个文件/文件夹：\n{listing}\n\n"
+                "把它们压缩吗？"):
+            return
+        output = filedialog.asksaveasfilename(
+            title="保存压缩包", defaultextension=".zip",
+            filetypes=[("ZIP", "*.zip"), ("7Z", "*.7z"),
+                       ("TAR.GZ", "*.tar.gz")])
+        if not output:
+            return
+
+        def work():
+            result = compress_clipboard_files(
+                Path(output), paths=paths, password=gui_password(),
+                progress=gui_progress, cancel_event=cancel_event,
+                clean_junk=gui_clean_junk())
+            return f"{len(result.used)} 个文件 -> {result.output}"
+        run_async(work, "剪贴板粘贴压缩完成")
+
+    def do_comment() -> None:
+        """压缩包注释/笔记编辑（学 Bandizip/PeaZip/WinRAR）。"""
+        from .core import get_archive_comment, set_archive_comment
+        archive = filedialog.askopenfilename(
+            title="选择 ZIP 压缩包（注释/笔记）",
+            filetypes=[("ZIP", "*.zip"), ("所有文件", "*.*")])
+        if not archive:
+            return
+        archive_path = Path(archive)
+        try:
+            current = get_archive_comment(archive_path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("失败", str(exc))
+            return
+        window = tk.Toplevel(root)
+        window.title(f"压缩包注释/笔记：{archive_path.name}")
+        window.geometry("520x380")
+        tk.Label(window, text="注释会存在 ZIP 包里，别人用 Bandizip/WinRAR/"
+                 "本工具打开都能看到（上限 65535 字节）",
+                 font=FONT_BODY, wraplength=480).pack(padx=PAD, pady=PAD)
+        text_box = tk.Text(window, height=10, wrap="word", font=FONT_BODY)
+        text_box.pack(padx=PAD, fill="both", expand=True)
+        text_box.insert("end", current)
+        count_label = tk.Label(window, text="", font=FONT_BODY)
+        count_label.pack(padx=PAD, pady=4)
+
+        def update_count(_event=None) -> None:
+            size = len(text_box.get("1.0", "end-1c").encode("utf-8"))
+            count_label.config(text=f"当前 {size} / 65535 字节")
+
+        text_box.bind("<KeyRelease>", update_count)
+        update_count()
+
+        def save() -> None:
+            try:
+                set_archive_comment(
+                    archive_path, text_box.get("1.0", "end-1c"))
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("失败", str(exc))
+                return
+            set_status(f"✅ 已保存压缩包注释：{archive_path.name}")
+            window.destroy()
+
+        def clear() -> None:
+            text_box.delete("1.0", "end")
+            update_count()
+
+        row = tk.Frame(window)
+        row.pack(pady=(0, PAD))
+        tk.Button(row, text="保存注释", font=FONT_GROUP,
+                  command=save).pack(side="left", padx=5)
+        tk.Button(row, text="清空（保存后生效）", font=FONT_BODY,
+                  command=clear).pack(side="left", padx=5)
+        apply_theme()
+
+    def do_password_gen() -> None:
+        """生成强密码，可复制或直接填入上方密码框。"""
+        from .core import generate_password, password_strength
+        generated = generate_password(20)
+        window = tk.Toplevel(root)
+        window.title("生成强密码")
+        window.geometry("440x220")
+        tk.Label(window, text=f"已生成 20 位强密码（强度："
+                 f"{password_strength(generated)}）",
+                 font=FONT_BODY).pack(padx=PAD, pady=PAD)
+        entry = tk.Entry(window, font=FONT_BODY, justify="center")
+        entry.insert(0, generated)
+        entry.pack(padx=PAD, fill="x")
+
+        def copy_it() -> None:
+            root.clipboard_clear()
+            root.clipboard_append(generated)
+            set_status("✅ 强密码已复制到剪贴板")
+
+        def fill_it() -> None:
+            password_entry.delete(0, "end")
+            password_entry.insert(0, generated)
+            set_status("✅ 强密码已填入密码框，压缩/解压时会用它")
+            window.destroy()
+
+        row = tk.Frame(window)
+        row.pack(pady=PAD)
+        tk.Button(row, text="复制", font=FONT_BODY,
+                  command=copy_it).pack(side="left", padx=5)
+        tk.Button(row, text="填入密码框", font=FONT_GROUP,
+                  command=fill_it).pack(side="left", padx=5)
+        apply_theme()
+
+    def do_vault() -> None:
+        """压缩密码箱（学 Bandizip Pro/PeaZip 密码管理器，只管压缩密码）。
+
+        主密码解锁后：把上方密码框的密码按名称存入、或取出填回密码框。
+        密码箱文件加密存放在用户目录，主密码不落盘、丢了无法找回。
+        """
+        from .core import (VAULT_DEFAULT_PATH, vault_add, vault_get,
+                           vault_list, vault_remove)
+        window = tk.Toplevel(root)
+        window.title("压缩密码箱")
+        window.geometry("480x460")
+        tk.Label(window, text=f"密码箱文件：{VAULT_DEFAULT_PATH}\n"
+                 "用主密码加密保存压缩包密码；主密码丢了无法找回，请记牢",
+                 font=FONT_BODY, wraplength=440).pack(padx=PAD, pady=PAD)
+        master_row = tk.Frame(window)
+        master_row.pack(fill="x", padx=PAD, pady=4)
+        tk.Label(master_row, text="主密码", font=FONT_BODY,
+                 width=10, anchor="w").pack(side="left")
+        master_entry = tk.Entry(master_row, show="*", font=FONT_BODY)
+        master_entry.pack(side="left", fill="x", expand=True)
+        name_row = tk.Frame(window)
+        name_row.pack(fill="x", padx=PAD, pady=4)
+        tk.Label(name_row, text="名称", font=FONT_BODY,
+                 width=10, anchor="w").pack(side="left")
+        name_entry = tk.Entry(name_row, font=FONT_BODY)
+        name_entry.pack(side="left", fill="x", expand=True)
+        listbox = tk.Listbox(window, height=8, font=FONT_BODY)
+        listbox.pack(padx=PAD, pady=6, fill="both", expand=True)
+        vault_status = tk.Label(window, text="输入主密码后点「列出名称」"
+                                "（第一次用：填名称+上方密码框，点「存入」新建）",
+                                font=FONT_BODY, wraplength=440)
+        vault_status.pack(padx=PAD, pady=4)
+
+        def master() -> str:
+            return master_entry.get()
+
+        def refresh_names(names) -> None:
+            listbox.delete(0, "end")
+            for name in names:
+                listbox.insert("end", name)
+            vault_status.config(text=f"密码箱里共 {len(names)} 条")
+
+        def list_names() -> None:
+            try:
+                refresh_names(vault_list(VAULT_DEFAULT_PATH, master()))
+            except Exception as exc:  # noqa: BLE001
+                vault_status.config(text=f"❌ {exc}")
+
+        def save_current() -> None:
+            name = name_entry.get().strip()
+            current = gui_password()
+            if not name:
+                vault_status.config(text="❌ 先填名称（如「工作备份包」）")
+                return
+            if not current:
+                vault_status.config(
+                    text="❌ 上方密码框是空的：先填要保存的压缩包密码")
+                return
+            try:
+                refresh_names(vault_add(VAULT_DEFAULT_PATH, master(),
+                                        name, current))
+                vault_status.config(text=f"✅ 已存入「{name}」")
+            except Exception as exc:  # noqa: BLE001
+                vault_status.config(text=f"❌ {exc}")
+
+        def fill_selected() -> None:
+            selection = listbox.curselection()
+            name = (listbox.get(selection[0]) if selection
+                    else name_entry.get().strip())
+            if not name:
+                vault_status.config(text="❌ 先在列表里选一条，或填名称")
+                return
+            try:
+                password = vault_get(VAULT_DEFAULT_PATH, master(), name)
+            except Exception as exc:  # noqa: BLE001
+                vault_status.config(text=f"❌ {exc}")
+                return
+            password_entry.delete(0, "end")
+            password_entry.insert(0, password)
+            set_status(f"✅ 已把「{name}」的密码填入密码框")
+            window.destroy()
+
+        def remove_selected() -> None:
+            selection = listbox.curselection()
+            if not selection:
+                vault_status.config(text="❌ 先在列表里选一条")
+                return
+            name = listbox.get(selection[0])
+            if not messagebox.askyesno("删除", f"删除密码箱里的「{name}」？"):
+                return
+            try:
+                refresh_names(vault_remove(VAULT_DEFAULT_PATH, master(), name))
+            except Exception as exc:  # noqa: BLE001
+                vault_status.config(text=f"❌ {exc}")
+
+        row = tk.Frame(window)
+        row.pack(pady=(0, PAD))
+        for text, command in (("列出名称", list_names),
+                              ("存入上方密码", save_current),
+                              ("取出填入密码框", fill_selected),
+                              ("删除选中", remove_selected)):
+            tk.Button(row, text=text, font=FONT_BODY,
+                      command=command).pack(side="left", padx=4)
+        apply_theme()
+
     # ---------------- 主题 ----------------
     def apply_theme() -> None:
         theme = THEMES["dark" if theme_state["dark"] else "light"]
@@ -465,7 +1099,7 @@ def run_gui() -> int:
                 options = {"bg": theme["status_bg"], "fg": theme["status_fg"]}
             elif name in ("labelframe", "frame", "toplevel", "tk", "label"):
                 options = {"bg": theme["bg"], "fg": theme["fg"]}
-            elif name == "button":
+            elif name in ("button", "checkbutton", "radiobutton"):
                 options = {"bg": theme["surface"], "fg": theme["fg"],
                            "activebackground": theme["status_bg"],
                            "activeforeground": theme["fg"],
@@ -512,28 +1146,40 @@ def run_gui() -> int:
         "包内图片预览": do_archive_images,
         "ZIP 修复抢救": do_repair,
         "批量图片转换/压缩": do_image_convert,
+        "文件管理器（双栏）": do_file_manager,
+        "粘贴剪贴板压缩": do_clipboard_compress,
+        "分别压缩": do_separate,
+        "包内搜索": do_search_archive,
+        "查找重复文件": do_duplicates,
+        "校验清单": do_checksum,
+        "压缩包注释/笔记": do_comment,
+        "生成强密码": do_password_gen,
+        "压缩密码箱": do_vault,
         "深色/浅色模式": toggle_theme,
         "取消当前任务": cancel_event.set,
     }
     for group_name, labels in BUTTON_GROUPS:
         frame = tk.LabelFrame(root, text=group_name, font=FONT_GROUP,
                               padx=PAD, pady=6)
-        frame.pack(fill="x", padx=PAD, pady=(8, 0))
+        frame.pack(fill="x", padx=PAD, pady=(5, 0))
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
         for index, label in enumerate(labels):
             button = tk.Button(frame, text=label, font=FONT_BODY,
                                command=commands[label])
-            # 单按钮的分组（如图片工具）横跨两列，不留半边空位
-            span = 2 if len(labels) == 1 else 1
+            # 单按钮分组/奇数个的最后一个横跨两列，不留半边空位
+            span = 2 if len(labels) == 1 or (
+                len(labels) % 2 == 1 and index == len(labels) - 1) else 1
             button.grid(row=index // 2, column=index % 2, columnspan=span,
-                        sticky="ew", padx=4, pady=4)
+                        sticky="ew", padx=4, pady=2)
             if label not in ("深色/浅色模式", "取消当前任务"):
                 action_buttons.append(button)
 
-    footer = tk.Label(root, text="永远无广告、无捆绑、无弹窗 🐶",
-                      font=FONT_BODY)
-    footer.pack(pady=12)
+    footer = tk.Label(
+        root, text="永远无广告、无捆绑、无弹窗 🐶  快捷键：Ctrl+V 粘贴压缩 · "
+                   "Ctrl+F 包内搜索 · Ctrl+D 查找重复文件",
+        font=FONT_BODY, wraplength=520)
+    footer.pack(pady=7)
 
     if has_dnd:
         def on_drop(event) -> None:  # noqa: ANN001 - tkinter 事件
@@ -574,7 +1220,8 @@ def run_gui() -> int:
                             lambda: compress(
                                 Path(output), paths, password=gui_password(),
                                 progress=gui_progress,
-                                cancel_event=cancel_event),
+                                cancel_event=cancel_event,
+                                clean_junk=gui_clean_junk()),
                             "已压缩到")
             except Exception as exc:  # noqa: BLE001
                 messagebox.showerror("失败", str(exc))
@@ -582,6 +1229,24 @@ def run_gui() -> int:
         root.drop_target_register(DND_FILES)
         root.dnd_bind("<<Drop>>", on_drop)
 
+    def on_ctrl_v(event):  # noqa: ANN001 - tkinter 事件
+        if event.widget.winfo_class() in ("Entry", "Text"):
+            return None  # 正在输入框里打字，Ctrl+V 是普通粘贴
+        do_clipboard_compress()
+        return "break"
+
+    root.bind("<Control-v>", on_ctrl_v)
+
+    def _shortcut(action):
+        def handler(event):  # noqa: ANN001 - tkinter 事件
+            if event.widget.winfo_class() in ("Entry", "Text"):
+                return None
+            action()
+            return "break"
+        return handler
+
+    root.bind("<Control-f>", _shortcut(do_search_archive))
+    root.bind("<Control-d>", _shortcut(do_duplicates))
     apply_theme()
     root.mainloop()
     return 0
