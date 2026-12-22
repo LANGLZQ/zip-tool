@@ -18,6 +18,7 @@ def main() -> int:
         "--collect-all", "py7zr",
         "--collect-all", "pyzipper",
         "--collect-all", "brotli",
+        "--collect-all", "PIL",
         "--collect-all", "zstandard",
         "--collect-all", "zipcore",
         "zip_tool.py",

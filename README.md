@@ -106,3 +106,20 @@ python3 zip_tool.py extract a.txt.br 输出目录
 - batch-extract 单个包失败不中断其余，最后汇总；有失败退出码为 1；同名子目录自动加 -2/-3
 - .br 没装 brotli 时会明确提示安装，不崩溃；list/info/test/preview/convert 都支持 .br
 - 安全：zip/tar/7z/rar 里的符号链接/硬链接条目一律拒绝解压，防逃逸输出目录
+
+## v5.2 新功能
+
+学 HoneyView（不解压看包内图、批量转换缩放）、Bandizip（包内预览）、ImageGlass（缩放/压缩）：
+
+```bash
+python3 zip_tool.py images 包.zip                    # 不解压列出包内图片及尺寸
+python3 zip_tool.py images 包.zip --extract-dir 图目录  # 把包内图片全部提取出来
+python3 zip_tool.py image-info 照片.jpg               # 看本地图片格式/尺寸/大小
+python3 zip_tool.py image-convert 输出目录 照片文件夹 --format webp --quality 85 --max-width 1920
+python3 zip_tool.py image-convert 输出目录 a.png b.jpg --format jpg --scale 50
+```
+
+- `images` 支持 zip/tar/7z/rar/iso/单文件包；尺寸靠标准库解析文件头（PNG/GIF/JPEG/BMP/WebP/TIFF），没装 Pillow 也能列；提取时同名自动加 -2/-3，不覆盖已有文件
+- `image-convert` 支持 jpg/png/webp/bmp/gif/tiff 互转（别名 `img-convert`），文件夹递归收集图片；`--quality 1-100` 主要影响 jpg/webp，webp 质量 100 为无损；`--max-width/--max-height` 只缩小不放大；透明图转 jpg 自动白底；按 EXIF 方向摆正、输出不带 EXIF/GPS；动图只转第一帧并注明；单张失败不中断其余，绝不覆盖原图
+- 图片转换需要可选依赖 Pillow：`pip install Pillow`（或 `pip install -r requirements.txt`）；没装时会明确提示，不崩溃
+- 图形界面按钮分组排布（压缩与解压 / 查看与修复 / 图片工具 / 其他），新增 ZIP 修复抢救、批量解压、包内图片预览（缩略看图、提取选中/全部）、批量图片转换/压缩入口；状态栏醒目显示进度，拖多个压缩包进来直接批量解压
