@@ -25,9 +25,12 @@ from .core import (HASH_ALGORITHMS, VAULT_DEFAULT_PATH, VERSION,
                    vault_add, vault_get, vault_list, vault_remove,
                    write_context_menu, zip_add, zip_remove)
 from .gui import run_gui
+from .win_extra import (check_archive_windows, doctor_report,
+                        ensure_utf8_stdio, fix_zip_names)
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()  # Windows 控制台中文/emoji 不崩
     parser = argparse.ArgumentParser(description="小狗压缩工具：压缩 / 解压 / 查看")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -236,6 +239,13 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("left", type=Path); p_cmp.add_argument("right", type=Path)
     p_cmp.add_argument("--hash", action="store_true", help="同名同大小也算内容哈希")
     p_cmp.add_argument("--password", nargs="?", const="__PROMPT__")
+    p_fix = sub.add_parser("fix-names", help="按代码页修复乱码包名并转 UTF-8（学 Bandizip/7-Zip -mcp）")
+    p_fix.add_argument("archive", type=Path); p_fix.add_argument("output", type=Path)
+    p_fix.add_argument("--codepage", default="936", help="936=简体GBK 950=繁体Big5 932=日文 949=韩文，默认936")
+    p_wc = sub.add_parser("windows-check", help="查包内名字在 Windows 上会不会出事（保留名/非法字符/超长/大小写冲突）")
+    p_wc.add_argument("archive", type=Path)
+    p_wc.add_argument("--base-dir", default="", help="打算解压到的目录，用于算总路径长度")
+    sub.add_parser("doctor", help="环境诊断：编码/可选依赖/Windows 注意事项")
     sub.add_parser("gui", help="打开图形界面")
     sub.add_parser("version", help="显示版本")
 
@@ -526,6 +536,17 @@ def main(argv: list[str] | None = None) -> int:
             for n,a,b in r.changed: print(f"已变化: {n} ({a} -> {b} 字节)" if a>=0 else f"已变化/不可读: {n}")
             print(f"相同 {len(r.same)} 个, 只左 {len(r.only_left)}, 只右 {len(r.only_right)}, 变化 {len(r.changed)}")
             return 0 if r.identical else 1
+        elif args.command == "fix-names":
+            r = fix_zip_names(args.archive, args.output, codepage=args.codepage)
+            for old, new in r.renamed: print(f"修复：{old} -> {new}")
+            print(f"完成：修复 {len(r.renamed)} 个，原样保留 {r.kept} 个 -> {r.output}")
+        elif args.command == "windows-check":
+            issues = check_archive_windows(args.archive, base_dir=args.base_dir)
+            for i in issues: print(f"⚠️ {i}")
+            print("Windows 检查：" + (f"发现 {len(issues)} 个问题" if issues else "没问题 ✅"))
+            return 1 if issues else 0
+        elif args.command == "doctor":
+            for line in doctor_report(): print(line)
         elif args.command == "version":
             print(f"小狗压缩工具 v{VERSION}")
         elif args.command == "gui":

@@ -2279,20 +2279,40 @@ def parse_clipboard_file_list(text: str) -> list[Path]:
             continue
         if len(line) >= 2 and line[0] == line[-1] and line[0] in "\"'":
             line = line[1:-1].strip()
-        if line.lower().startswith("file://"):
-            parsed = urlparse(line)
-            decoded = unquote(parsed.path)
-            if re.match(r"^[a-zA-Z]:$", parsed.netloc or ""):
-                decoded = f"{parsed.netloc}{decoded}"
-            elif parsed.netloc and parsed.netloc not in ("", "localhost"):
-                decoded = f"//{parsed.netloc}{decoded}"
-            if re.match(r"^/[a-zA-Z]:", decoded):  # file:///C:/... 
-                decoded = decoded[1:]
-            line = decoded
+        if line.lower().startswith("file:"):
+            # Windows 形态五花八门：file:///C:/x、file://C:/x、
+            # file://C:\x（str(Path) 拼出来的就是这种，urlparse 会把
+            # C:\Users\... 当 netloc 解析出 //C:/... 假重复项）、
+            # file://localhost/C:/x、file://server/share/x（UNC）。
+            rest = line[5:].replace("\\", "/")
+            drive = re.match(r"^/{0,3}([a-zA-Z]:/.*)$", rest)
+            if drive:
+                line = unquote(drive.group(1))
+            elif rest.lower().startswith("//localhost/"):
+                line = unquote(rest[len("//localhost"):])
+                if re.match(r"^/[a-zA-Z]:", line):
+                    line = line[1:]
+            else:
+                parsed = urlparse("file:" + rest)
+                decoded = unquote(parsed.path)
+                if parsed.netloc and parsed.netloc not in ("", "localhost"):
+                    decoded = f"//{parsed.netloc}{decoded}"
+                if re.match(r"^/[a-zA-Z]:", decoded):  # file:///C:/...
+                    decoded = decoded[1:]
+                line = decoded
         if not line:
             continue
+        if re.match(r"^[a-zA-Z]:[\\/]", line) or line.startswith("\\\\"):
+            line = line.replace("\\", "/")  # Windows 路径统一斜杠，跨平台一致
         path = Path(line).expanduser()
-        key = str(path).replace("\\", "/").lower() if re.match(r"^[a-zA-Z]:", str(path)) else str(path)
+        norm = str(path).replace("\\", "/")
+        # Windows 盘符/UNC 路径大小写不敏感，混合斜杠与重复斜杠视为同一路径去重
+        if re.match(r"^[a-zA-Z]:", norm) or norm.startswith("//"):
+            unc = norm.startswith("//")
+            norm = re.sub(r"/{2,}", "/", norm).lower()
+            key = ("//" + norm.lstrip("/")) if unc else norm
+        else:
+            key = norm
         if key not in seen:
             seen.add(key)
             paths.append(path)
