@@ -741,11 +741,24 @@ class V53Test(unittest.TestCase):
         self.assertEqual(paths, [self.base / "a.txt", self.base / "b.log"])
         spaced = parse_clipboard_file_list(
             "file:///tmp/%E4%B8%AD%E6%96%87%20a.txt")
-        self.assertEqual(str(spaced[0]), "/tmp/中文 a.txt")
+        self.assertEqual(spaced[0].as_posix(), "/tmp/中文 a.txt")
         win = parse_clipboard_file_list("file:///C:/Users/x/a.txt")
-        self.assertEqual(str(win[0]), "C:/Users/x/a.txt")
+        self.assertEqual(win[0].as_posix(), "C:/Users/x/a.txt")
+        # Windows 各种 file URI 形态 + 纯路径混写，同一文件只留一份
+        # （CI 失败形态：file://C:\... 曾解析出 //C:/... 重复项）
+        win_forms = parse_clipboard_file_list(
+            "file://C:\\Users\\x\\a.txt\n"
+            "file://C:/Users/x/a.txt\n"
+            "file:///C:/Users/x/a.txt\n"
+            "file://localhost/C:/Users/x/a.txt\n"
+            "C:\\Users\\x\\a.txt\n"
+            "c:/users/X/A.TXT\n"
+            "file://server/share/b.txt\n"
+            "\\\\server\\share\\b.txt\n")
+        self.assertEqual([p.as_posix() for p in win_forms],
+                         ["C:/Users/x/a.txt", "//server/share/b.txt"])
         as_json = parse_clipboard_file_list('["/tmp/x.txt", "/tmp/y.txt"]')
-        self.assertEqual([str(p) for p in as_json],
+        self.assertEqual([p.as_posix() for p in as_json],
                          ["/tmp/x.txt", "/tmp/y.txt"])
         self.assertEqual(parse_clipboard_file_list(""), [])
         self.assertEqual(parse_clipboard_file_list("cut\n"), [])
