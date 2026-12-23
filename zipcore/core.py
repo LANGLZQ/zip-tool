@@ -2282,7 +2282,9 @@ def parse_clipboard_file_list(text: str) -> list[Path]:
         if line.lower().startswith("file://"):
             parsed = urlparse(line)
             decoded = unquote(parsed.path)
-            if parsed.netloc and parsed.netloc not in ("", "localhost"):
+            if re.match(r"^[a-zA-Z]:$", parsed.netloc or ""):
+                decoded = f"{parsed.netloc}{decoded}"
+            elif parsed.netloc and parsed.netloc not in ("", "localhost"):
                 decoded = f"//{parsed.netloc}{decoded}"
             if re.match(r"^/[a-zA-Z]:", decoded):  # file:///C:/... 
                 decoded = decoded[1:]
@@ -2290,7 +2292,7 @@ def parse_clipboard_file_list(text: str) -> list[Path]:
         if not line:
             continue
         path = Path(line).expanduser()
-        key = str(path)
+        key = str(path).replace("\\", "/").lower() if re.match(r"^[a-zA-Z]:", str(path)) else str(path)
         if key not in seen:
             seen.add(key)
             paths.append(path)
