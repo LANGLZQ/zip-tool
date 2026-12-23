@@ -472,7 +472,7 @@ class V51Test(unittest.TestCase):
 
     def test_version_530(self):
         from zip_tool import VERSION
-        self.assertEqual(VERSION, "5.4.0")
+        self.assertEqual(VERSION, "5.5.0")
 
 
 class V52Test(unittest.TestCase):
@@ -906,7 +906,7 @@ class V53Test(unittest.TestCase):
     def test_gui_v53_entries_and_version(self):
         from zip_tool import VERSION
         from zipcore.gui import BUTTON_GROUPS, THEMES
-        self.assertEqual(VERSION, "5.4.0")
+        self.assertEqual(VERSION, "5.5.0")
         labels = [label for _group, group in BUTTON_GROUPS for label in group]
         for expected in ("文件管理器（双栏）", "粘贴剪贴板压缩",
                          "压缩包注释/笔记", "生成强密码", "压缩密码箱"):
@@ -1093,7 +1093,7 @@ class V54Test(unittest.TestCase):
     def test_gui_v54_entries_and_version(self):
         from zip_tool import VERSION
         from zipcore.gui import BUTTON_GROUPS
-        self.assertEqual(VERSION, "5.4.0")
+        self.assertEqual(VERSION, "5.5.0")
         labels = [label for _group, group in BUTTON_GROUPS
                   for label in group]
         for expected in ("分别压缩", "包内搜索", "查找重复文件", "校验清单"):
