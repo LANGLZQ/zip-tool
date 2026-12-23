@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 from .core import (HASH_ALGORITHMS, VAULT_DEFAULT_PATH, VERSION,
-                   batch_convert_images, batch_extract, browse_directory,
+                   batch_convert_images, batch_extract, browse_directory, compare_archives,
                    compress, compress_clipboard_files, compress_separate,
                    convert_archive, create_checksum_manifest,
                    find_duplicates, format_size, hash_file, search_archive,
@@ -232,6 +232,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sep.add_argument("--exclude", action="append", default=[])
     p_sep.add_argument("--clean-junk", action="store_true")
 
+    p_cmp = sub.add_parser("compare", help="对比两个压缩包：新增/删除/变化（学 PeaZip）")
+    p_cmp.add_argument("left", type=Path); p_cmp.add_argument("right", type=Path)
+    p_cmp.add_argument("--hash", action="store_true", help="同名同大小也算内容哈希")
+    p_cmp.add_argument("--password", nargs="?", const="__PROMPT__")
     sub.add_parser("gui", help="打开图形界面")
     sub.add_parser("version", help="显示版本")
 
@@ -515,6 +519,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"分别压缩完成：成功 {len(results) - failed} 个，"
                   f"失败 {failed} 个")
             return 1 if failed else 0
+        elif args.command == "compare":
+            r = compare_archives(args.left, args.right, hash_content=args.hash, password=args.password)
+            for n in r.only_left: print(f"只在左包: {n}")
+            for n in r.only_right: print(f"只在右包: {n}")
+            for n,a,b in r.changed: print(f"已变化: {n} ({a} -> {b} 字节)" if a>=0 else f"已变化/不可读: {n}")
+            print(f"相同 {len(r.same)} 个, 只左 {len(r.only_left)}, 只右 {len(r.only_right)}, 变化 {len(r.changed)}")
+            return 0 if r.identical else 1
         elif args.command == "version":
             print(f"小狗压缩工具 v{VERSION}")
         elif args.command == "gui":

@@ -58,7 +58,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-VERSION = "5.4.0"
+VERSION = "5.5.0"
 # 解压安全上限：防压缩炸弹把磁盘写满
 MAX_EXTRACT_BYTES = 20 * 1024**3
 MAX_EXTRACT_FILES = 100_000
@@ -2635,3 +2635,43 @@ def vault_remove(path: Path, master: str, name: str) -> list[str]:
     del entries[name]
     _vault_save(path, master, entries, iterations)
     return sorted(entries)
+
+
+@dataclass
+class ArchiveCompare:
+    only_left: list[str]
+    only_right: list[str]
+    changed: list[tuple[str, int, int]]  # name, left size, right size
+    same: list[str]
+    @property
+    def identical(self) -> bool:
+        return not (self.only_left or self.only_right or self.changed)
+
+def compare_archives(left: Path, right: Path, hash_content: bool = False,
+                     password: str | None = None) -> ArchiveCompare:
+    """对比两个压缩包（学 PeaZip/WinRAR 包对比）：新增/删除/大小变化/相同。
+    hash_content=True 时同名同大小也读内容算 SHA-256，抓同大小改内容；
+    加密/读不了的条目按大小判定并在 changed 中以 -1 标记一侧不可读。"""
+    def entries(a):
+        d={}
+        for e in inspect_archive(a):
+            if not e.is_dir:
+                d[e.name.replace("\\","/")] = e
+        return d
+    L,R=entries(left),entries(right)
+    only_l=sorted(set(L)-set(R)); only_r=sorted(set(R)-set(L))
+    changed=[]; same=[]
+    for name in sorted(set(L)&set(R)):
+        if L[name].size!=R[name].size:
+            changed.append((name,L[name].size,R[name].size)); continue
+        if hash_content:
+            try:
+                import hashlib
+                hl=hashlib.sha256(read_archive_entry(left,name,password)).hexdigest()
+                hr=hashlib.sha256(read_archive_entry(right,name,password)).hexdigest()
+            except Exception:
+                changed.append((name,-1,-1)); continue
+            if hl!=hr:
+                changed.append((name,L[name].size,R[name].size)); continue
+        same.append(name)
+    return ArchiveCompare(only_l,only_r,changed,same)

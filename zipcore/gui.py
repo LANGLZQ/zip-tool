@@ -12,7 +12,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .core import (VERSION, batch_convert_images, batch_extract, compress,
+from .core import (VERSION, compare_archives, batch_convert_images, batch_extract, compress,
                    compress_separate, create_checksum_manifest, extract,
                    extract_archive_image, extract_archive_images,
                    find_duplicates, format_size, inspect_archive,
@@ -40,7 +40,7 @@ BUTTON_GROUPS = [
                     "文件管理器（双栏）", "粘贴剪贴板压缩", "分别压缩"]),
     ("查看与修复", ["查看包内内容", "包内文件浏览", "包内图片预览",
                     "ZIP 修复抢救", "压缩包注释/笔记", "包内搜索",
-                    "查找重复文件", "校验清单"]),
+                    "查找重复文件", "校验清单", "对比压缩包"]),
     ("图片工具", ["批量图片转换/压缩"]),
     ("密码工具", ["生成强密码", "压缩密码箱"]),
     ("其他", ["深色/浅色模式", "取消当前任务"]),
@@ -663,6 +663,16 @@ def run_gui() -> int:
                   command=verify_it).pack(side="left", padx=5)
         apply_theme()
 
+    def do_compare() -> None:
+        left=filedialog.askopenfilename(title="选左压缩包")
+        if not left: return
+        right=filedialog.askopenfilename(title="选右压缩包")
+        if not right: return
+        def work():
+            r=compare_archives(Path(left),Path(right),hash_content=True)
+            lines=[f"只在左包: {n}" for n in r.only_left]+[f"只在右包: {n}" for n in r.only_right]+[f"已变化: {n}" for n,_,_ in r.changed]
+            return "\n".join(lines[:30]) or "两个包内容相同 ✅"
+        run_async(work,"对比完成")
     def do_file_manager() -> None:
         """双栏文件管理器（学 7-Zip/PeaZip）：左栏本地文件、右栏包内条目。
 
@@ -1152,6 +1162,7 @@ def run_gui() -> int:
         "包内搜索": do_search_archive,
         "查找重复文件": do_duplicates,
         "校验清单": do_checksum,
+        "对比压缩包": do_compare,
         "压缩包注释/笔记": do_comment,
         "生成强密码": do_password_gen,
         "压缩密码箱": do_vault,
