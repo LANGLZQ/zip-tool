@@ -180,3 +180,8 @@ python3 zip_tool.py compress 包.zip 文件夹 --clean-junk --exclude '*.log' --
 - `compress-separate` 支持 zip/7z/tar/tar.gz 等打包格式，重名自动加 -2/-3 不覆盖旧包，单个失败不中断其余、失败不留半截包，有失败退出码为 1
 - `--clean-junk` 排除 `.DS_Store`/`__MACOSX`/`._*`/`Thumbs.db`/`desktop.ini`/`__pycache__`/`*.pyc` 等系统垃圾（发给 Windows 同事不再一堆无用文件）；`--exclude` 可重复，认 `*.log`、`build/`、`docs/*.tmp` 写法。zip/7z/tar/加密 zip/剪贴板压缩/分别压缩都生效；排除光了明确报错、不留空包；不加选项行为和以前完全一样，不偷偷删文件
 - 图形界面新增「分别压缩」「包内搜索」「查找重复文件」「校验清单」按钮和「压缩时排除系统垃圾」勾选框；包内文件浏览加即时过滤框（学 7-Zip/PeaZip）；包内图片预览加「上一张/下一张」和左右方向键连续翻页（学好压）；快捷键 Ctrl+F 包内搜索、Ctrl+D 查找重复文件（Ctrl+V 粘贴压缩不变）；主窗口间距压缩，按钮变多也不裁底部
+
+## v5.5 新功能
+```bash
+python3 zip_tool.py compare 旧.zip 新.zip --hash  # 对比两包新增/删除/变化
+```

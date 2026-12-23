@@ -1,4 +1,6 @@
 # 更新日志
+## v5.5.0 · 2026-12-23
+- 对比压缩包（学 PeaZip/WinRAR 包对比）：`compare 左包 右包 [--hash]` 列只左/只右/已变化/相同，有差异退出码1；--hash 同名同大小也算SHA-256抓同大小改内容；GUI新增「对比压缩包」按钮。调研：7-Zip 26.06、NanaZip 7.0、PeaZip 11.5、Bandizip 7.47、Keka、WinRAR 7.23（只学功能不学广告）。
 
 ## v5.4.0 · 2026-12-22
 - 查找重复文件（学 PeaZip duplicate finder）：`duplicates 目录... [--min-size 字节/--algorithm]`，先按大小分组只对同大小文件算哈希，符号链接跳过、硬链接/重复传入不算重复，报告组数与只留一份可省空间；只报告绝不自动删除
